@@ -64,6 +64,55 @@ class BatchSplitValidationTests(TestCase):
 		self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
 		self.assertEqual(res.data.get('error'), 'split_quantity must be a valid integer.')
 
+	def test_batch_split_duplicate_number_returns_400(self):
+		payload = {
+			"batch_id": str(self.batch.id),
+			"new_batch_number": "BATCH-001",
+			"split_quantity": 10,
+		}
+		res = self.client.post("/api/inventory/batches/split/", payload, format='json')
+		self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+
+	def test_batch_split_copies_pricing_tiers_and_updates_stock(self):
+		self.batch.rate_a = 110
+		self.batch.rate_b = 105
+		self.batch.rate_c = 102
+		self.batch.save(update_fields=['rate_a', 'rate_b', 'rate_c'])
+		payload = {
+			"batch_id": str(self.batch.id),
+			"new_batch_number": "BATCH-001-S2",
+			"split_quantity": 25,
+		}
+		res = self.client.post("/api/inventory/batches/split/", payload, format='json')
+		self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+		new_batch = ProductBatch.objects.get(id=res.data['new_batch'])
+		self.assertEqual(float(new_batch.rate_a), 110.0)
+		self.assertEqual(float(new_batch.rate_b), 105.0)
+		self.assertEqual(float(new_batch.rate_c), 102.0)
+		self.assertEqual(float(StockPoint.objects.get(batch=new_batch, warehouse=self.warehouse).quantity), 25.0)
+		self.assertEqual(float(StockPoint.objects.get(batch=self.batch, warehouse=self.warehouse).quantity), 55.0)
+
+	def test_batch_list_search_by_batch_number_and_total_stock(self):
+		res = self.client.get("/api/inventory/batches/?search=BATCH-001")
+		self.assertEqual(res.status_code, status.HTTP_200_OK)
+		rows = res.data.get('results', res.data)
+		self.assertEqual(len(rows), 1)
+		self.assertEqual(rows[0]['batch_number'], 'BATCH-001')
+		self.assertEqual(rows[0]['total_stock'], 80.0)
+
+	def test_completed_stock_transfer_cannot_be_deleted(self):
+		from inventory.models import StockTransfer
+		dst = Warehouse.objects.create(name="Branch Warehouse", created_by=self.tenant)
+		tr = StockTransfer.objects.create(
+			source_warehouse=self.warehouse,
+			destination_warehouse=dst,
+			status='completed',
+			created_by=self.tenant,
+		)
+		res = self.client.delete(f"/api/inventory/transfers/{tr.id}/")
+		self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+		self.assertTrue(StockTransfer.objects.filter(id=tr.id).exists())
+
 
 class ProductCreateIdempotencyTests(TestCase):
 	def setUp(self):

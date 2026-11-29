@@ -28,11 +28,38 @@ class ManagerPermissionMiddleware:
         if not path.startswith('/api/'):
             return self.get_response(request)
             
-        bypass = ['/api/users/', '/api/subscription/', '/api/ai/', '/api/integration/']
+        bypass = ['/api/users/', '/api/subscription/', '/api/ai/', '/api/integration/', '/api/hr/']
         if any(path.startswith(prefix) for prefix in bypass):
             return self.get_response(request)
 
-        # Attempt to authenticate if not already done by Django session auth
+        module = None
+        if path.startswith('/api/billing/sales-invoices') or \
+           path.startswith('/api/billing/customers') or \
+           path.startswith('/api/billing/quotations') or \
+           path.startswith('/api/billing/sales-orders') or \
+           path.startswith('/api/billing/credit-notes') or \
+           path.startswith('/api/billing/delivery-challans') or \
+           path.startswith('/api/billing/invoice-settings'):
+            module = 'sales'
+        elif path.startswith('/api/billing/purchase-bills') or \
+             path.startswith('/api/billing/vendors') or \
+             path.startswith('/api/billing/vendor-products') or \
+             path.startswith('/api/billing/debit-notes'):
+            module = 'purchases'
+        elif path.startswith('/api/inventory'):
+            module = 'inventory'
+        elif path.startswith('/api/ledger') or \
+             path.startswith('/api/billing/payments') or \
+             path.startswith('/api/billing/gst') or \
+             path.startswith('/api/billing/reports') or \
+             path.startswith('/api/reports') or \
+             path.startswith('/api/analytics'):
+            module = 'financials'
+
+        if module is None:
+            return self.get_response(request)
+
+        # Attempt to authenticate only for routes governed by this middleware
         if not hasattr(request, 'user') or not request.user.is_authenticated:
             try:
                 auth_result = self.jwt_auth.authenticate(request)
@@ -45,39 +72,12 @@ class ManagerPermissionMiddleware:
             permissions = getattr(request.user, 'permissions', {}) or {}
             if not isinstance(permissions, dict):
                 permissions = {}
-            
-            module = None
-            
-            if path.startswith('/api/billing/sales-invoices') or \
-               path.startswith('/api/billing/customers') or \
-               path.startswith('/api/billing/quotations') or \
-               path.startswith('/api/billing/sales-orders') or \
-               path.startswith('/api/billing/credit-notes') or \
-               path.startswith('/api/billing/delivery-challans') or \
-               path.startswith('/api/billing/invoice-settings'):
-                module = 'sales'
-            elif path.startswith('/api/billing/purchase-bills') or \
-                 path.startswith('/api/billing/vendors') or \
-                 path.startswith('/api/billing/vendor-products') or \
-                 path.startswith('/api/billing/debit-notes'):
-                module = 'purchases'
-            elif path.startswith('/api/inventory'):
-                module = 'inventory'
-            elif path.startswith('/api/ledger') or \
-                 path.startswith('/api/billing/payments') or \
-                 path.startswith('/api/billing/gst') or \
-                 path.startswith('/api/billing/reports') or \
-                 path.startswith('/api/reports') or \
-                 path.startswith('/api/analytics'):
-                module = 'financials'
-            
-            if module:
-                perm_level = _resolve_permission_level(permissions, module)
-                
-                if perm_level == 'none':
-                    return JsonResponse({'success': False, 'error': f"You don't have permission to access the {module} module."}, status=403)
-                elif perm_level == 'view' and request.method not in ['GET', 'HEAD', 'OPTIONS']:
-                    return JsonResponse({'success': False, 'error': f"You only have view access for the {module} module."}, status=403)
+
+            perm_level = _resolve_permission_level(permissions, module)
+            if perm_level == 'none':
+                return JsonResponse({'success': False, 'error': f"You don't have permission to access the {module} module."}, status=403)
+            elif perm_level == 'view' and request.method not in ['GET', 'HEAD', 'OPTIONS']:
+                return JsonResponse({'success': False, 'error': f"You only have view access for the {module} module."}, status=403)
                 
         return self.get_response(request)
 

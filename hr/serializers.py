@@ -68,6 +68,20 @@ def can_view_salary(user, employee=None):
     return False
 
 
+class EmployeeSlimSerializer(serializers.ModelSerializer):
+    """Lightweight employee serializer for dropdowns and selectors (no salary/TDS/KYC queries)."""
+    department_name = serializers.CharField(source='department.name', read_only=True, default='')
+    designation_name = serializers.CharField(source='designation.name', read_only=True, default='')
+
+    class Meta:
+        model = Employee
+        fields = [
+            'id', 'employee_code', 'full_name', 'personal_email',
+            'department', 'department_name', 'designation', 'designation_name',
+            'status', 'employment_type',
+        ]
+
+
 class EmployeeSerializer(serializers.ModelSerializer):
     department_name = serializers.CharField(source='department.name', read_only=True)
     designation_name = serializers.CharField(source='designation.name', read_only=True)
@@ -281,8 +295,39 @@ class EmployeeSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError("Please enter a valid phone number (10 to 11 digits, e.g., 9876543210 or 09876543210).")
         return value
 
+    def _get_latest_assignment(self, obj):
+        if hasattr(obj, '_cached_latest_assignment'):
+            return obj._cached_latest_assignment
+        prefetched = getattr(obj, '_prefetched_objects_cache', {}).get('salary_assignments')
+        if prefetched is not None:
+            items = list(prefetched)
+            latest = max(
+                items,
+                key=lambda a: (a.effective_from, a.created_at, str(a.id)),
+            ) if items else None
+        else:
+            latest = obj.salary_assignments.order_by(*LATEST_ASSIGNMENT_ORDER).first()
+        obj._cached_latest_assignment = latest
+        return latest
+
+    def _get_hrms_settings_cached(self, tenant):
+        cache_dict = getattr(self, '_hrms_settings_cache', None)
+        if cache_dict is None:
+            cache_dict = {}
+            self._hrms_settings_cache = cache_dict
+        tid = getattr(tenant, 'id', tenant)
+        if tid not in cache_dict:
+            from hr.services.payroll_engine import get_hrms_settings
+            cache_dict[tid] = get_hrms_settings(tenant)
+        return cache_dict[tid]
+
     def get_kyc_documents(self, obj):
-        docs = obj.documents.filter(document_type__in=['aadhaar', 'pan', 'marksheet_10th'])
+        kyc_types = ('aadhaar', 'pan', 'marksheet_10th')
+        prefetched = getattr(obj, '_prefetched_objects_cache', {}).get('documents')
+        if prefetched is not None:
+            docs = [d for d in prefetched if d.document_type in kyc_types]
+        else:
+            docs = obj.documents.filter(document_type__in=kyc_types)
         return [
             {
                 'id': str(d.id),
@@ -298,10 +343,15 @@ class EmployeeSerializer(serializers.ModelSerializer):
     def get_current_ctc(self, obj):
         if obj.employment_type == 'contract':
             return str(obj.contract_fee or '0.00')
-        latest = obj.salary_assignments.order_by(*LATEST_ASSIGNMENT_ORDER).first()
+        latest = self._get_latest_assignment(obj)
         if latest:
             return str(latest.monthly_ctc)
-        latest_hist = obj.salary_history.order_by('-effective_date', '-created_at').first()
+        prefetched_hist = getattr(obj, '_prefetched_objects_cache', {}).get('salary_history')
+        if prefetched_hist is not None:
+            items = list(prefetched_hist)
+            latest_hist = max(items, key=lambda h: (h.effective_date, h.created_at)) if items else None
+        else:
+            latest_hist = obj.salary_history.order_by('-effective_date', '-created_at').first()
         if latest_hist:
             return str(latest_hist.new_salary)
         return '0.00'
@@ -329,7 +379,7 @@ class EmployeeSerializer(serializers.ModelSerializer):
                 'employer_contributions': {'total_employer_cost': '0.00'},
                 'employer_estimates': {'total_employer_cost': '0.00'},
             }
-        latest = obj.salary_assignments.order_by(*LATEST_ASSIGNMENT_ORDER).first()
+        latest = self._get_latest_assignment(obj)
         if not latest or latest.monthly_ctc <= 0:
             return None
         ctc = latest.monthly_ctc
@@ -360,7 +410,7 @@ class EmployeeSerializer(serializers.ModelSerializer):
         from hr.services.work_state import resolve_work_state
         import datetime as _dt
         from hr.services.tds_service import compute_dynamic_tds
-        hrms = get_hrms_settings(obj.tenant)
+        hrms = self._get_hrms_settings_cached(obj.tenant)
         pf_parts = compute_pf(basic, hrms)
         esi_parts = compute_esi(gross, hrms)
         epf = pf_parts['employee_pf']
@@ -982,13 +1032,16 @@ class LeaveBalanceSerializer(serializers.ModelSerializer):
         return int(val) if val.is_integer() else val
 
     def get_used(self, obj):
-        from django.db.models import Sum
-        approved_sum = LeaveApplication.objects.filter(
-            employee=obj.employee,
-            leave_type=obj.leave_type,
-            start_date__year=obj.year,
-            status='approved'
-        ).aggregate(total=Sum('computed_days'))['total']
+        if hasattr(obj, 'annotated_used_days'):
+            approved_sum = obj.annotated_used_days
+        else:
+            from django.db.models import Sum
+            approved_sum = LeaveApplication.objects.filter(
+                employee=obj.employee,
+                leave_type=obj.leave_type,
+                start_date__year=obj.year,
+                status='approved'
+            ).aggregate(total=Sum('computed_days'))['total']
 
         entitlement_diff = 0.0
         if obj.leave_type and obj.leave_type.annual_entitlement is not None and obj.balance is not None:
@@ -1305,12 +1358,18 @@ class PayrollRunSerializer(serializers.ModelSerializer):
         ]
 
     def get_critical_exceptions_count(self, obj):
+        if hasattr(obj, 'annotated_critical_exceptions_count'):
+            return obj.annotated_critical_exceptions_count
         return obj.exceptions.filter(severity='critical', is_resolved=False).count()
 
     def get_warning_exceptions_count(self, obj):
+        if hasattr(obj, 'annotated_warning_exceptions_count'):
+            return obj.annotated_warning_exceptions_count
         return obj.exceptions.filter(severity='warning', is_resolved=False).count()
 
     def get_employee_count(self, obj):
+        if hasattr(obj, 'annotated_employee_count'):
+            return obj.annotated_employee_count
         return obj.payslips.count()
 
     def validate(self, data):
@@ -1470,7 +1529,12 @@ class PayslipSerializer(serializers.ModelSerializer):
         if obj.lop_days > 0 and obj.total_working_days:
             working_days = Decimal(str(obj.total_working_days))
             lop_days = Decimal(str(obj.lop_days))
-            assignment = obj.employee.salary_assignments.order_by(*LATEST_ASSIGNMENT_ORDER).first()
+            prefetched = getattr(obj.employee, '_prefetched_objects_cache', {}).get('salary_assignments')
+            if prefetched is not None:
+                items = list(prefetched)
+                assignment = max(items, key=lambda a: (a.effective_from, a.created_at, str(a.id))) if items else None
+            else:
+                assignment = obj.employee.salary_assignments.order_by(*LATEST_ASSIGNMENT_ORDER).first()
             if assignment and working_days > 0:
                 ctc = Decimal(str(assignment.monthly_ctc or 0))
                 return str((ctc * lop_days / working_days).quantize(Decimal('0.01')))

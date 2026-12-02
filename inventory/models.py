@@ -275,12 +275,25 @@ class StockTransfer(models.Model):
     source_warehouse = models.ForeignKey(Warehouse, related_name='transfers_out', on_delete=models.PROTECT)
     destination_warehouse = models.ForeignKey(Warehouse, related_name='transfers_in', on_delete=models.PROTECT)
     transfer_date = models.DateField(default=datetime.date.today)
-    status = models.CharField(max_length=20, default='completed', choices=[('pending', 'Pending'), ('completed', 'Completed')])
+    status = models.CharField(
+        max_length=20,
+        default='completed',
+        choices=[('pending', 'Pending'), ('completed', 'Completed'), ('reversed', 'Reversed')],
+    )
     notes = models.TextField(blank=True, null=True)
     reason = models.CharField(max_length=255, blank=True, default='')
     reference_no = models.CharField(max_length=64, blank=True, default='')
     transfer_classification = models.CharField(max_length=20, choices=CLASSIFICATION_CHOICES, default='intra_state')
     idempotency_key = models.CharField(max_length=64, blank=True, default='')
+    reversed_at = models.DateTimeField(null=True, blank=True)
+    reversed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name='reversed_transfers',
+    )
+    reversal_reason = models.CharField(max_length=255, blank=True, default='')
     # UAT P1 #15: same-GSTIN transfer = delivery challan at weighted-average cost, no GST.
     challan_number = models.CharField(max_length=30, blank=True, default='')
     total_value = models.DecimalField(max_digits=14, decimal_places=2, default=0)

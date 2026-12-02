@@ -328,9 +328,17 @@ class WarehouseListCreateView(generics.ListCreateAPIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
+        from django.db.models import DecimalField, Sum, Value
+        from django.db.models.functions import Coalesce
         return (
             Warehouse.objects
             .filter(created_by=self.request.user.active_tenant)
+            .annotate(
+                total_quantity=Coalesce(
+                    Sum('stock_points__quantity'),
+                    Value(0, output_field=DecimalField(max_digits=15, decimal_places=3)),
+                )
+            )
             .order_by('name', 'id')
         )
 
@@ -538,12 +546,30 @@ class StockTransferDetailView(generics.RetrieveUpdateDestroyAPIView):
 
     def destroy(self, request, *args, **kwargs):
         instance = self.get_object()
-        if instance.status == 'completed':
+        if instance.status in ('completed', 'reversed'):
             return Response(
-                {'error': 'Completed stock transfers cannot be deleted because stock and accounting journals are already posted. Create a reverse transfer instead.'},
+                {'error': 'Completed or reversed stock transfers cannot be deleted because stock and accounting journals are already posted. Use reverse instead.'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
         return super().destroy(request, *args, **kwargs)
+
+
+@api_view(['POST'])
+@permission_classes([permissions.IsAuthenticated])
+def stock_transfer_reverse(request, pk):
+    """Reverse a completed stock transfer atomically with reason and contra GL."""
+    from .transfer_service import TransferError, reverse_transfer
+    tenant = request.user.active_tenant
+    reason = (request.data.get('reason') or '').strip()
+    try:
+        transfer = reverse_transfer(pk, request.user, tenant, reason)
+    except LookupError:
+        return Response({'error': 'Stock transfer not found.'}, status=status.HTTP_404_NOT_FOUND)
+    except TransferError as exc:
+        msg = exc.errors[0] if exc.errors else 'Could not reverse transfer.'
+        code = status.HTTP_409_CONFLICT if 'Cannot reverse:' in msg else status.HTTP_400_BAD_REQUEST
+        return Response({'error': msg, 'errors': exc.errors}, status=code)
+    return Response(StockTransferSerializer(transfer, context={'request': request}).data)
 
 @api_view(['GET'])
 @permission_classes([permissions.IsAuthenticated])

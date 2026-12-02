@@ -25,6 +25,7 @@ urlpatterns = [
     path('transfers/preview/', views.stock_transfer_preview, name='stock-transfer-preview'),
     path('transfers/<uuid:pk>/', views.StockTransferDetailView.as_view(), name='stock-transfer-detail'),
     path('transfers/<uuid:pk>/challan/', views.stock_transfer_challan, name='stock-transfer-challan'),
+    path('transfers/<uuid:pk>/reverse/', views.stock_transfer_reverse, name='stock-transfer-reverse'),
     
     # Reports
     path('reports/expiry/', views.expiry_report, name='expiry-report'),

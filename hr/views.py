@@ -9,7 +9,8 @@ from rest_framework.response import Response
 from rest_framework.exceptions import ValidationError, PermissionDenied
 from rest_framework.decorators import action
 from django.db import transaction
-from django.db.models import ProtectedError
+from django.db.models import ProtectedError, Subquery, OuterRef, Sum, Count, Q, DecimalField
+from django.db.models.functions import Coalesce
 from django.utils import timezone
 
 logger = logging.getLogger(__name__)
@@ -24,7 +25,7 @@ from .models import (
     EmployeeTaxDeclaration, Holiday
 )
 from .serializers import (
-    DepartmentSerializer, DesignationSerializer, EmployeeSerializer,
+    DepartmentSerializer, DesignationSerializer, EmployeeSerializer, EmployeeSlimSerializer,
     AttendanceRecordSerializer, LeaveTypeSerializer, LeaveBalanceSerializer,
     LeaveApplicationSerializer, SalaryStructureSerializer, EmployeeSalaryAssignmentSerializer,
     PayrollRunSerializer, PayslipSerializer, EmployeeSalaryHistorySerializer,
@@ -246,18 +247,27 @@ class EmployeeViewSet(viewsets.ModelViewSet):
     serializer_class = EmployeeSerializer
     permission_classes = [permissions.IsAuthenticated, HRPermission]
 
+    def get_serializer_class(self):
+        if self.action == 'list' and self.request.query_params.get('slim') in ('1', 'true', 'True'):
+            return EmployeeSlimSerializer
+        return super().get_serializer_class()
+
     def get_queryset(self):
         tenant = getattr(self.request.user, 'active_tenant', self.request.user)
-        qs = Employee.objects.filter(tenant=tenant)
-        
+        qs = Employee.objects.filter(tenant=tenant).select_related(
+            'department', 'designation', 'branch', 'reporting_manager', 'user', 'tenant'
+        )
+        if not (self.action == 'list' and self.request.query_params.get('slim') in ('1', 'true', 'True')):
+            qs = qs.prefetch_related('documents', 'salary_assignments', 'salary_history')
+
         if self.request.user.role == 'employee':
             qs = qs.filter(user=self.request.user)
-            
+
         status = self.request.query_params.get('status')
         if status:
             qs = qs.filter(status=status)
-            
-        return qs
+
+        return qs.order_by('-created_at', 'id')
 
     @action(detail=True, methods=['post', 'get'], url_path='doj-correction')
     def doj_correction(self, request, pk=None):
@@ -1436,18 +1446,31 @@ class LeaveBalanceViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
+        used_subquery = (
+            LeaveApplication.objects.filter(
+                employee_id=OuterRef('employee_id'),
+                leave_type_id=OuterRef('leave_type_id'),
+                start_date__year=OuterRef('year'),
+                status='approved',
+            )
+            .values('employee_id')
+            .annotate(total=Sum('computed_days'))
+            .values('total')[:1]
+        )
+        annotation = Coalesce(Subquery(used_subquery, output_field=DecimalField(max_digits=7, decimal_places=2)), Decimal('0.00'))
+
         if user.role == 'employee':
             emp = Employee.objects.filter(user=user).first()
             if not emp:
                 emp = Employee.objects.filter(personal_email=user.email).first()
             if emp:
-                return LeaveBalance.objects.filter(employee=emp).select_related('employee', 'leave_type').order_by('leave_type__name')
-            return LeaveBalance.objects.filter(employee__user=user).select_related('employee', 'leave_type').order_by('leave_type__name')
+                return LeaveBalance.objects.filter(employee=emp).select_related('employee', 'leave_type').annotate(annotated_used_days=annotation).order_by('leave_type__name')
+            return LeaveBalance.objects.filter(employee__user=user).select_related('employee', 'leave_type').annotate(annotated_used_days=annotation).order_by('leave_type__name')
         tenant = getattr(user, 'active_tenant', user)
-        return LeaveBalance.objects.filter(employee__tenant=tenant).select_related('employee', 'leave_type').order_by('leave_type__name')
+        return LeaveBalance.objects.filter(employee__tenant=tenant).select_related('employee', 'leave_type').annotate(annotated_used_days=annotation).order_by('leave_type__name')
 
     def list(self, request, *args, **kwargs):
-        # Lazily seed missing balances so UI shows zero rows with leave type names
+        # Lazily seed missing balances in bulk so UI shows zero rows with leave type names without N+1 loops
         user = request.user
         tenant = getattr(user, 'active_tenant', user)
         year = timezone.now().year
@@ -1463,20 +1486,35 @@ class LeaveBalanceViewSet(viewsets.ModelViewSet):
                 LeaveType.objects.get_or_create(tenant=tenant, name=lt_data['name'], defaults=lt_data)
 
         if getattr(user, 'role', None) == 'employee':
-            emp = Employee.objects.filter(user=user).first()
-            if not emp:
-                emp = Employee.objects.filter(personal_email=user.email).first()
+            emp = Employee.objects.filter(user=user).first() or Employee.objects.filter(personal_email=user.email).first()
             if emp:
                 try:
                     leave_service.ensure_employee_leave_balances(emp, year=year)
                 except Exception:
                     logger.exception('Failed to seed leave balances for employee %s', emp.id)
         else:
-            for emp in Employee.objects.filter(tenant=tenant, status='active'):
-                try:
-                    leave_service.ensure_employee_leave_balances(emp, year=year)
-                except Exception:
-                    logger.exception('Failed to seed leave balances for employee %s', emp.id)
+            paid_types = list(LeaveType.objects.filter(tenant=tenant, is_paid=True))
+            if paid_types:
+                active_emp_ids = list(Employee.objects.filter(tenant=tenant, status='active').values_list('id', flat=True))
+                if active_emp_ids:
+                    existing_pairs = set(
+                        LeaveBalance.objects.filter(
+                            employee_id__in=active_emp_ids, year=year
+                        ).values_list('employee_id', 'leave_type_id')
+                    )
+                    missing = [
+                        LeaveBalance(
+                            employee_id=eid,
+                            leave_type=lt,
+                            year=year,
+                            balance=lt.annual_entitlement,
+                        )
+                        for eid in active_emp_ids
+                        for lt in paid_types
+                        if (eid, lt.id) not in existing_pairs
+                    ]
+                    if missing:
+                        LeaveBalance.objects.bulk_create(missing, ignore_conflicts=True)
         return super().list(request, *args, **kwargs)
 
     def check_permissions(self, request):
@@ -1606,20 +1644,39 @@ class LeaveApproveView(APIView):
             application.save()
 
             import datetime
+            existing_att = {
+                a.date: a
+                for a in AttendanceRecord.objects.filter(
+                    employee=application.employee,
+                    date__range=(application.start_date, application.end_date),
+                )
+            }
+            to_create = []
+            to_update = []
             current_date = application.start_date
-            
             while current_date <= application.end_date:
-                existing_holiday = AttendanceRecord.objects.filter(
-                    employee=application.employee, date=current_date, status='holiday'
-                ).exists()
-
-                if current_date.isoweekday() != 7 and not existing_holiday:
-                    att, created = AttendanceRecord.objects.update_or_create(
-                        employee=application.employee,
-                        date=current_date,
-                        defaults={'status': 'leave', 'tenant': tenant}
-                    )
+                existing = existing_att.get(current_date)
+                is_holiday = existing is not None and existing.status == 'holiday'
+                if current_date.isoweekday() != 7 and not is_holiday:
+                    if existing is None:
+                        to_create.append(
+                            AttendanceRecord(
+                                employee=application.employee,
+                                date=current_date,
+                                status='leave',
+                                tenant=tenant,
+                            )
+                        )
+                    elif existing.status != 'leave' or existing.tenant_id != getattr(tenant, 'id', tenant):
+                        existing.status = 'leave'
+                        existing.tenant = tenant
+                        to_update.append(existing)
                 current_date += datetime.timedelta(days=1)
+
+            if to_create:
+                AttendanceRecord.objects.bulk_create(to_create)
+            if to_update:
+                AttendanceRecord.objects.bulk_update(to_update, ['status', 'tenant'])
 
         after = {'status': application.status, 'lwp_days': str(application.lwp_days)}
         audit_service.log_update(request, application, before=before, after=after)
@@ -1662,7 +1719,7 @@ class SalaryStructureViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         tenant = getattr(self.request.user, 'active_tenant', self.request.user)
-        return SalaryStructure.objects.filter(tenant=tenant)
+        return SalaryStructure.objects.filter(tenant=tenant).prefetch_related('components')
 
     def perform_create(self, serializer):
         tenant = getattr(self.request.user, 'active_tenant', self.request.user)
@@ -1693,7 +1750,7 @@ class SalaryAssignmentViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         tenant = getattr(self.request.user, 'active_tenant', self.request.user)
-        return EmployeeSalaryAssignment.objects.filter(tenant=tenant)
+        return EmployeeSalaryAssignment.objects.filter(tenant=tenant).select_related('employee', 'salary_structure')
 
     def perform_create(self, serializer):
         tenant = getattr(self.request.user, 'active_tenant', self.request.user)
@@ -1724,8 +1781,40 @@ class PayrollRunViewSet(viewsets.ModelViewSet):
     payroll_action = True
 
     def get_queryset(self):
+        from django.db.models import IntegerField
         tenant = getattr(self.request.user, 'active_tenant', self.request.user)
-        return PayrollRun.objects.filter(tenant=tenant)
+        critical_sq = (
+            PayrollException.objects.filter(
+                payroll_run_id=OuterRef('pk'), severity='critical', is_resolved=False
+            )
+            .values('payroll_run_id')
+            .annotate(c=Count('id'))
+            .values('c')[:1]
+        )
+        warning_sq = (
+            PayrollException.objects.filter(
+                payroll_run_id=OuterRef('pk'), severity='warning', is_resolved=False
+            )
+            .values('payroll_run_id')
+            .annotate(c=Count('id'))
+            .values('c')[:1]
+        )
+        emp_sq = (
+            Payslip.objects.filter(payroll_run_id=OuterRef('pk'))
+            .values('payroll_run_id')
+            .annotate(c=Count('id'))
+            .values('c')[:1]
+        )
+        return (
+            PayrollRun.objects.filter(tenant=tenant)
+            .select_related('approved_by', 'paid_by', 'locked_by', 'reopened_by', 'payment_account')
+            .annotate(
+                annotated_critical_exceptions_count=Coalesce(Subquery(critical_sq, output_field=IntegerField()), 0),
+                annotated_warning_exceptions_count=Coalesce(Subquery(warning_sq, output_field=IntegerField()), 0),
+                annotated_employee_count=Coalesce(Subquery(emp_sq, output_field=IntegerField()), 0),
+            )
+            .order_by('-year', '-month', '-created_at')
+        )
 
     def perform_create(self, serializer):
         tenant = getattr(self.request.user, 'active_tenant', self.request.user)
@@ -2125,10 +2214,13 @@ class PayslipViewSet(viewsets.ReadOnlyModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
+        base_qs = Payslip.objects.select_related(
+            'employee', 'employee__department', 'employee__designation', 'employee__branch', 'payroll_run'
+        ).prefetch_related('employee__salary_assignments')
         if user.role == 'employee':
-            return Payslip.objects.filter(employee__user=user)
+            return base_qs.filter(employee__user=user)
         tenant = getattr(user, 'active_tenant', user)
-        qs = Payslip.objects.filter(tenant=tenant)
+        qs = base_qs.filter(tenant=tenant)
         run_id = self.request.query_params.get('payroll_run')
         if run_id:
             qs = qs.filter(payroll_run_id=run_id)
@@ -2239,20 +2331,19 @@ class HRDashboardView(APIView):
         current_year = today.year
         current_month = today.month
         
-        total_employees = Employee.objects.filter(tenant=tenant).count()
-        active_employees = Employee.objects.filter(tenant=tenant, status='active').count()
-        
-        on_leave_today = AttendanceRecord.objects.filter(
-            tenant=tenant,
-            date=today,
-            status='leave'
-        ).count()
-        
-        present_today = AttendanceRecord.objects.filter(
-            tenant=tenant,
-            date=today,
-            status__in=['present', 'half_day']
-        ).count()
+        emp_counts = Employee.objects.filter(tenant=tenant).aggregate(
+            total=Count('id'),
+            active=Count('id', filter=Q(status='active')),
+        )
+        total_employees = emp_counts['total'] or 0
+        active_employees = emp_counts['active'] or 0
+
+        att_counts = AttendanceRecord.objects.filter(tenant=tenant, date=today).aggregate(
+            on_leave=Count('id', filter=Q(status='leave')),
+            present=Count('id', filter=Q(status__in=['present', 'half_day'])),
+        )
+        on_leave_today = att_counts['on_leave'] or 0
+        present_today = att_counts['present'] or 0
         
         # Current month payroll run
         current_payroll = PayrollRun.objects.filter(
@@ -2481,9 +2572,9 @@ class EmployeeTaskViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         user = self.request.user
         if user.role == 'employee':
-            return EmployeeTask.objects.filter(employee__user=user)
+            return EmployeeTask.objects.filter(employee__user=user).select_related('employee', 'assigned_by')
         tenant = getattr(user, 'active_tenant', user)
-        return EmployeeTask.objects.filter(employee__tenant=tenant)
+        return EmployeeTask.objects.filter(employee__tenant=tenant).select_related('employee', 'assigned_by')
 
     def perform_create(self, serializer):
         user = self.request.user
@@ -2524,9 +2615,9 @@ class EmployeeQueryViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         user = self.request.user
         if user.role == 'employee':
-            return EmployeeQuery.objects.filter(employee__user=user)
+            return EmployeeQuery.objects.filter(employee__user=user).select_related('employee')
         tenant = getattr(user, 'active_tenant', user)
-        return EmployeeQuery.objects.filter(employee__tenant=tenant)
+        return EmployeeQuery.objects.filter(employee__tenant=tenant).select_related('employee')
 
     def perform_create(self, serializer):
         user = self.request.user
@@ -2700,7 +2791,7 @@ class EmployeeSalaryHistoryViewSet(viewsets.ReadOnlyModelViewSet):
     def get_queryset(self):
         user = self.request.user
         tenant = getattr(user, 'active_tenant', user)
-        qs = EmployeeSalaryHistory.objects.filter(employee__tenant=tenant)
+        qs = EmployeeSalaryHistory.objects.filter(employee__tenant=tenant).select_related('employee', 'salary_structure')
         if user.role == 'employee':
             try:
                 emp = Employee.objects.get(tenant=tenant, user=user)
@@ -2723,7 +2814,7 @@ class OvertimeRecordViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         user = self.request.user
         tenant = getattr(user, 'active_tenant', user)
-        qs = OvertimeRecord.objects.filter(tenant=tenant)
+        qs = OvertimeRecord.objects.filter(tenant=tenant).select_related('employee', 'approved_by')
         if user.role == 'employee':
             try:
                 emp = Employee.objects.get(tenant=tenant, user=user)
@@ -2771,7 +2862,7 @@ class EmployeeAdvanceLoanViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         user = self.request.user
         tenant = getattr(user, 'active_tenant', user)
-        qs = EmployeeAdvanceLoan.objects.filter(tenant=tenant)
+        qs = EmployeeAdvanceLoan.objects.filter(tenant=tenant).select_related('employee', 'disbursed_by')
         if user.role == 'employee':
             try:
                 emp = Employee.objects.get(tenant=tenant, user=user)
@@ -2817,7 +2908,7 @@ class PayrollExceptionViewSet(viewsets.ReadOnlyModelViewSet):
 
     def get_queryset(self):
         tenant = getattr(self.request.user, 'active_tenant', self.request.user)
-        qs = PayrollException.objects.filter(tenant=tenant)
+        qs = PayrollException.objects.filter(tenant=tenant).select_related('employee', 'payroll_run')
         payroll_run_id = self.request.query_params.get('payroll_run')
         if payroll_run_id:
             qs = qs.filter(payroll_run_id=payroll_run_id)
@@ -2876,7 +2967,7 @@ class HRDocumentViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         user = self.request.user
         tenant = getattr(user, 'active_tenant', user)
-        qs = HRDocument.objects.filter(tenant=tenant)
+        qs = HRDocument.objects.filter(tenant=tenant).select_related('employee', 'uploaded_by')
         if user.role == 'employee':
             try:
                 emp = Employee.objects.get(tenant=tenant, user=user)

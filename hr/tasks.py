@@ -26,12 +26,12 @@ from django.conf import settings
 from hr.models import Employee
 from integration.tasks import send_async_email_notification
 
-def send_via_integration(email, subject, message, html_body=None):
+def send_via_integration(email, subject, message, html_body=None, employee=None):
     try:
-        emp = Employee.objects.filter(personal_email=email).first()
+        emp = employee or Employee.objects.filter(personal_email=email).first()
         if emp:
             send_async_email_notification.delay(
-                str(emp.tenant.id),
+                str(emp.tenant_id),
                 email,
                 subject,
                 message,
@@ -47,8 +47,9 @@ def send_via_integration(email, subject, message, html_body=None):
 @shared_task
 def send_employee_account_creation_email(employee_email, name, password, business_name):
     # Retrieve designation
+    emp = None
     try:
-        emp = Employee.objects.filter(personal_email=employee_email).first()
+        emp = Employee.objects.select_related('designation').filter(personal_email=employee_email).first()
         designation = emp.designation.name if (emp and emp.designation) else "Team Member"
     except Exception:
         designation = "Team Member"

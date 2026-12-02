@@ -115,19 +115,85 @@ class ProductSerializer(QuantityAsNumberMixin, serializers.ModelSerializer):
 class WarehouseSerializer(serializers.ModelSerializer):
     class Meta:
         model = Warehouse
-        fields = ['id', 'name', 'address', 'gstin', 'is_active', 'created_by']
-        read_only_fields = ['id', 'created_by']
+        fields = [
+            'id', 'name', 'code', 'address', 'state', 'contact_person',
+            'phone', 'email', 'warehouse_type', 'gstin', 'is_active',
+            'archived_at', 'archive_reason', 'created_by', 'created_at',
+        ]
+        read_only_fields = ['id', 'archived_at', 'created_by', 'created_at']
+
+    def validate(self, attrs):
+        request = self.context.get('request')
+        user = request.user if request else None
+        tenant = getattr(user, 'active_tenant', user) if user else None
+
+        code = attrs.get('code')
+        if code is not None:
+            code = str(code).strip().upper()
+            attrs['code'] = code
+            if code and tenant:
+                qs = Warehouse.objects.filter(created_by=tenant, code__iexact=code)
+                if self.instance:
+                    qs = qs.exclude(pk=self.instance.pk)
+                if qs.exists():
+                    raise serializers.ValidationError({'code': f"Warehouse code '{code}' already exists."})
+
+        gstin = attrs.get('gstin')
+        if gstin is not None:
+            gstin = str(gstin).strip().upper()
+            attrs['gstin'] = gstin
+            if gstin:
+                from billing.gst_utils import CODE_TO_STATE_NAME, get_state_code_from_gstin
+                if len(gstin) != 15 or not re.match(r'^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$', gstin):
+                    raise serializers.ValidationError({'gstin': 'Enter a valid 15-character GSTIN.'})
+                gst_state_code = get_state_code_from_gstin(gstin)
+                if gst_state_code not in CODE_TO_STATE_NAME:
+                    raise serializers.ValidationError({'gstin': 'GSTIN has an invalid state code.'})
+                if not attrs.get('state') and not (self.instance and self.instance.state):
+                    attrs['state'] = CODE_TO_STATE_NAME[gst_state_code]
+        return attrs
 
 class ProductBatchSerializer(serializers.ModelSerializer):
     product_name = serializers.CharField(source='product.name', read_only=True)
     total_stock = serializers.SerializerMethodField()
+    parent_batch_number = serializers.CharField(source='parent_batch.batch_number', read_only=True, default=None)
+    require_batch_dates = serializers.SerializerMethodField()
+    track_batches = serializers.SerializerMethodField()
+    available_quantity = serializers.SerializerMethodField()
+    stock_points = serializers.SerializerMethodField()
     
     class Meta:
         model = ProductBatch
         fields = [
             'id', 'product', 'product_name', 'batch_number', 'expiry_date', 
             'manufacturing_date', 'mrp', 'cost_price', 'sale_price', 
-            'is_active', 'notes', 'total_stock'
+            'is_active', 'notes', 'total_stock', 'parent_batch', 'parent_batch_number',
+            'quality_status', 'split_reason', 'require_batch_dates',
+            'track_batches', 'available_quantity', 'stock_points',
+        ]
+
+    def get_require_batch_dates(self, obj):
+        meta = getattr(obj.product, 'meta', None)
+        return bool(getattr(meta, 'require_batch_dates', False))
+
+    def get_track_batches(self, obj):
+        meta = getattr(obj.product, 'meta', None)
+        return bool(getattr(meta, 'track_batches', False))
+
+    def get_available_quantity(self, obj):
+        total = sum(float(sp.quantity or 0) for sp in obj.stock_points.all())
+        return round(total, 3)
+
+    def get_stock_points(self, obj):
+        return [
+            {
+                'id': str(sp.id),
+                'warehouse': str(sp.warehouse_id),
+                'warehouse_name': sp.warehouse.name if sp.warehouse_id else '',
+                'quantity': float(sp.quantity or 0),
+            }
+            for sp in obj.stock_points.all()
+            if (sp.quantity or 0) != 0
         ]
 
     def get_total_stock(self, obj):
@@ -141,6 +207,7 @@ class StockPointSerializer(QuantityAsNumberMixin, serializers.ModelSerializer):
     warehouse_name = serializers.CharField(source='warehouse.name', read_only=True)
     batch_number = serializers.CharField(source='batch.batch_number', read_only=True)
     expiry_date = serializers.DateField(source='batch.expiry_date', read_only=True)
+    quality_status = serializers.CharField(source='batch.quality_status', read_only=True)
     product_name = serializers.CharField(source='batch.product.name', read_only=True)
     product_id = serializers.PrimaryKeyRelatedField(source='batch.product', read_only=True)
     
@@ -148,7 +215,7 @@ class StockPointSerializer(QuantityAsNumberMixin, serializers.ModelSerializer):
         model = StockPoint
         fields = [
             'id', 'warehouse', 'warehouse_name', 'batch', 'batch_number', 
-            'expiry_date', 'quantity', 'product_name', 'product_id'
+            'expiry_date', 'quality_status', 'quantity', 'product_name', 'product_id'
         ]
 
 class StockTransferItemSerializer(UQCQuantityMixin, serializers.ModelSerializer):
@@ -168,16 +235,19 @@ class StockTransferSerializer(serializers.ModelSerializer):
     destination_warehouse_name = serializers.CharField(source='destination_warehouse.name', read_only=True)
     created_by = serializers.PrimaryKeyRelatedField(read_only=True)
     warnings = serializers.SerializerMethodField()
+    transfer_date = serializers.DateField(required=False)
 
     class Meta:
         model = StockTransfer
         fields = [
             'id', 'source_warehouse', 'source_warehouse_name', 
             'destination_warehouse', 'destination_warehouse_name',
-            'transfer_date', 'status', 'notes', 'items', 'created_by',
+            'transfer_date', 'status', 'notes', 'reason', 'reference_no',
+            'transfer_classification', 'idempotency_key',
+            'items', 'created_by',
             'challan_number', 'total_value', 'warnings',
         ]
-        read_only_fields = ['id', 'transfer_date', 'created_by', 'challan_number', 'total_value']
+        read_only_fields = ['id', 'created_by', 'challan_number', 'total_value', 'transfer_classification']
 
     def get_warnings(self, obj):
         from .transfer_service import transfer_warnings
@@ -186,7 +256,7 @@ class StockTransferSerializer(serializers.ModelSerializer):
     def update(self, instance, validated_data):
         # Stock and the journal are posted once at creation; editing lines/locations would desync them.
         validated_data.pop('items', None)
-        for f in ('source_warehouse', 'destination_warehouse'):
+        for f in ('source_warehouse', 'destination_warehouse', 'transfer_date', 'idempotency_key'):
             validated_data.pop(f, None)
         return super().update(instance, validated_data)
 
@@ -195,12 +265,18 @@ class StockTransferSerializer(serializers.ModelSerializer):
         from .models import StockPoint
         from .stock_sync import reconcile_product_stock, resolve_batch_for_product
         from .transfer_service import (
-            TransferError, next_challan_number, post_transfer_journal, validate_transfer,
+            TransferError, classify_transfer, next_challan_number, post_transfer_journal, validate_transfer,
         )
 
         items_data = validated_data.pop('items')
         request = self.context['request']
         tenant = getattr(request.user, 'active_tenant', request.user)
+        idem_key = (validated_data.get('idempotency_key') or '').strip()
+        if idem_key:
+            existing = StockTransfer.objects.filter(created_by=tenant, idempotency_key=idem_key).first()
+            if existing is not None:
+                return existing
+
         validated_data['created_by'] = tenant
         # Create as pending first so post_save signal does not move stock before items exist
         target_status = validated_data.get('status') or 'completed'
@@ -210,15 +286,25 @@ class StockTransferSerializer(serializers.ModelSerializer):
             lines = []
             for item_data in items_data:
                 product = item_data['product']
-                batch = item_data.get('batch') or resolve_batch_for_product(product)
+                batch = item_data.get('batch')
+                meta = getattr(product, 'meta', None)
+                if batch is None:
+                    if getattr(meta, 'track_batches', False):
+                        raise serializers.ValidationError({
+                            'items': [f'{product.name}: explicit batch selection is required for batch-tracked products.']
+                        })
+                    batch = resolve_batch_for_product(product)
                 lines.append((product, batch, item_data['quantity']))
             try:
-                total_value, valued = validate_transfer(
-                    tenant, validated_data.get('source_warehouse'), validated_data.get('destination_warehouse'), lines)
+                src = validated_data.get('source_warehouse')
+                dst = validated_data.get('destination_warehouse')
+                total_value, valued = validate_transfer(tenant, src, dst, lines)
+                classification = classify_transfer(tenant, src, dst)
             except TransferError as exc:
                 raise serializers.ValidationError({'items': exc.errors})
 
-            validated_data['challan_number'] = next_challan_number(tenant)
+            validated_data['transfer_classification'] = classification
+            validated_data['challan_number'] = next_challan_number(tenant, on_date=validated_data.get('transfer_date'))
             validated_data['total_value'] = total_value
             transfer = StockTransfer.objects.create(**validated_data)
 
@@ -255,6 +341,27 @@ class StockTransferSerializer(serializers.ModelSerializer):
                 transfer.status = 'completed'
                 transfer.save(update_fields=['status'])
                 post_transfer_journal(transfer, tenant, entered_by=request.user)
+
+            try:
+                from audit_log.models import AuditLog
+                AuditLog.objects.create(
+                    tenant=tenant,
+                    user=request.user,
+                    user_email=getattr(request.user, 'email', '') or '',
+                    action='CREATE',
+                    model_name='StockTransfer',
+                    object_id=str(transfer.id),
+                    object_repr=f"{transfer.challan_number} ({src.name} -> {dst.name})",
+                    changes={
+                        'challan_number': transfer.challan_number,
+                        'classification': classification,
+                        'reason': transfer.reason,
+                        'reference_no': transfer.reference_no,
+                        'total_value': str(total_value),
+                    },
+                )
+            except Exception:
+                pass
 
         return transfer
 

@@ -42,6 +42,38 @@ def location_gstin(warehouse, tenant):
     return g or (getattr(tenant, 'gstin', None) or '').strip().upper()
 
 
+def location_state(warehouse, tenant):
+    """Resolve state name/code from warehouse.state, warehouse.gstin, or tenant.state."""
+    from billing.gst_utils import CODE_TO_STATE_NAME, get_state_code_from_gstin, normalize_state_code
+    raw_state = (getattr(warehouse, 'state', None) or '').strip()
+    if raw_state:
+        code = normalize_state_code(raw_state)
+        return CODE_TO_STATE_NAME.get(code, raw_state.lower())
+    gstin = location_gstin(warehouse, tenant)
+    if gstin:
+        code = get_state_code_from_gstin(gstin)
+        if code:
+            return CODE_TO_STATE_NAME.get(code, code)
+    tenant_state = (getattr(tenant, 'state', None) or '').strip()
+    if tenant_state:
+        code = normalize_state_code(tenant_state)
+        return CODE_TO_STATE_NAME.get(code, tenant_state.lower())
+    return ''
+
+
+def classify_transfer(tenant, source, destination):
+    """Return ('intra_state' | 'inter_state' | 'inter_gstin_blocked')."""
+    if source is None or destination is None:
+        return 'intra_state'
+    if location_gstin(source, tenant) != location_gstin(destination, tenant):
+        return 'inter_gstin_blocked'
+    src_state = location_state(source, tenant)
+    dst_state = location_state(destination, tenant)
+    if src_state and dst_state and src_state != dst_state:
+        return 'inter_state'
+    return 'intra_state'
+
+
 def product_wac(product, tenant=None):
     """Weighted-average cost per unit (same hierarchy as the stock valuation report)."""
     from inventory.models import StockPoint
@@ -70,10 +102,21 @@ def validate_transfer(tenant, source, destination, lines):
         errors.append('Choose two different locations.')
     elif source.created_by_id != tenant.pk or destination.created_by_id != tenant.pk:
         errors.append('Unknown location.')
-    elif location_gstin(source, tenant) != location_gstin(destination, tenant):
-        errors.append(INTER_GSTIN_NOT_SUPPORTED)
+    else:
+        if not getattr(source, 'is_active', True):
+            errors.append(f"Source warehouse '{source.name}' is inactive/archived.")
+        if not getattr(destination, 'is_active', True):
+            errors.append(f"Destination warehouse '{destination.name}' is inactive/archived.")
+        if location_gstin(source, tenant) != location_gstin(destination, tenant):
+            errors.append(INTER_GSTIN_NOT_SUPPORTED)
     need = defaultdict(Decimal)
     for product, batch, qty in lines:
+        if batch is None:
+            errors.append(f'{product.name}: batch is required.')
+            continue
+        if getattr(batch, 'quality_status', 'released') == 'quarantine':
+            errors.append(f'{product.name} ({batch.batch_number}): batch is in quarantine and cannot be transferred.')
+            continue
         if to_qty(qty) <= 0:
             errors.append(f'{product.name}: quantity must be more than 0.')
         need[(product, batch)] += to_qty(qty)

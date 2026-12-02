@@ -347,6 +347,91 @@ class WarehouseDetailView(generics.RetrieveUpdateDestroyAPIView):
         if getattr(self, 'swagger_fake_view', False): return Warehouse.objects.none()
         return Warehouse.objects.filter(created_by=self.request.user.active_tenant)
 
+    def destroy(self, request, *args, **kwargs):
+        from django.db.models import Q
+        wh = self.get_object()
+        has_stock = StockPoint.objects.filter(warehouse=wh).exclude(quantity=0).exists()
+        has_transfers = StockTransfer.objects.filter(
+            Q(source_warehouse=wh) | Q(destination_warehouse=wh)
+        ).exists()
+        if has_stock or has_transfers:
+            reasons = []
+            if has_stock:
+                reasons.append("non-zero stock balances")
+            if has_transfers:
+                reasons.append("stock transfer history")
+            return Response(
+                {
+                    'error': (
+                        f"Cannot delete warehouse '{wh.name}' because it has "
+                        + " and ".join(reasons)
+                        + ". Archive it instead with a reason."
+                    ),
+                    'can_archive': True,
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+        return super().destroy(request, *args, **kwargs)
+
+
+@api_view(['POST'])
+@permission_classes([permissions.IsAuthenticated])
+def warehouse_archive(request, pk):
+    """Archive (deactivate) a warehouse with an auditable reason."""
+    from django.shortcuts import get_object_or_404
+    from django.utils import timezone
+    tenant = request.user.active_tenant
+    wh = get_object_or_404(Warehouse, pk=pk, created_by=tenant)
+    reason = (request.data.get('reason') or '').strip()
+    if not reason:
+        return Response({'error': 'Archive reason is required.'}, status=status.HTTP_400_BAD_REQUEST)
+    wh.is_active = False
+    wh.archived_at = timezone.now()
+    wh.archive_reason = reason
+    wh.save(update_fields=['is_active', 'archived_at', 'archive_reason'])
+    try:
+        from audit_log.models import AuditLog
+        AuditLog.objects.create(
+            tenant=tenant,
+            user=request.user,
+            user_email=getattr(request.user, 'email', '') or '',
+            action='ARCHIVE',
+            model_name='Warehouse',
+            object_id=str(wh.id),
+            object_repr=wh.name,
+            changes={'is_active': {'before': True, 'after': False}, 'reason': reason},
+        )
+    except Exception:
+        pass
+    return Response(WarehouseSerializer(wh, context={'request': request}).data)
+
+
+@api_view(['POST'])
+@permission_classes([permissions.IsAuthenticated])
+def warehouse_restore(request, pk):
+    """Restore an archived warehouse to active status."""
+    from django.shortcuts import get_object_or_404
+    tenant = request.user.active_tenant
+    wh = get_object_or_404(Warehouse, pk=pk, created_by=tenant)
+    wh.is_active = True
+    wh.archived_at = None
+    wh.save(update_fields=['is_active', 'archived_at'])
+    try:
+        from audit_log.models import AuditLog
+        AuditLog.objects.create(
+            tenant=tenant,
+            user=request.user,
+            user_email=getattr(request.user, 'email', '') or '',
+            action='UPDATE',
+            model_name='Warehouse',
+            object_id=str(wh.id),
+            object_repr=wh.name,
+            changes={'is_active': {'before': False, 'after': True}, 'event': 'RESTORE'},
+        )
+    except Exception:
+        pass
+    return Response(WarehouseSerializer(wh, context={'request': request}).data)
+
 
 @api_view(['GET'])
 @permission_classes([permissions.IsAuthenticated])
@@ -411,9 +496,8 @@ def stock_transfer_challan(request, pk):
 @api_view(['POST'])
 @permission_classes([permissions.IsAuthenticated])
 def stock_transfer_preview(request):
-    """UAT P1 #15: value + warnings BEFORE saving (no writes)."""
-    from .stock_sync import resolve_batch_for_product
-    from .transfer_service import TransferError, transfer_warnings, validate_transfer
+    """UAT P1 #15: value + warnings + intra/inter-state classification BEFORE saving (no writes)."""
+    from .transfer_service import TransferError, classify_transfer, transfer_warnings, validate_transfer
     tenant = request.user.active_tenant
     wh = {w.pk: w for w in Warehouse.objects.filter(created_by=tenant)}
     try:
@@ -425,6 +509,8 @@ def stock_transfer_preview(request):
             product = Product.objects.get(pk=it.get('product'), created_by=tenant)
             batch = ProductBatch.objects.filter(pk=it.get('batch'), product=product).first() if it.get('batch') else None
             if batch is None:
+                if getattr(getattr(product, 'meta', None), 'track_batches', False):
+                    return Response({'items': [f'{product.name}: explicit batch selection is required.']}, status=400)
                 batch = ProductBatch.objects.filter(product=product).order_by('created_at').first()
             if batch is None:
                 return Response({'items': [f'{product.name}: no stock at the source location.']}, status=400)
@@ -435,7 +521,11 @@ def stock_transfer_preview(request):
         total, _ = validate_transfer(tenant, src, dst, lines)
     except TransferError as exc:
         return Response({'items': exc.errors}, status=400)
-    return Response({'total_value': str(total), 'warnings': transfer_warnings(total)})
+    return Response({
+        'total_value': str(total),
+        'warnings': transfer_warnings(total),
+        'classification': classify_transfer(tenant, src, dst),
+    })
 
 
 class StockTransferDetailView(generics.RetrieveUpdateDestroyAPIView):
@@ -459,17 +549,24 @@ class StockTransferDetailView(generics.RetrieveUpdateDestroyAPIView):
 @permission_classes([permissions.IsAuthenticated])
 def batch_list(request):
     """
-    List product batches.
+    List product batches with stock points and parent/quality metadata.
     Optional filters: ?product=UUID &search=name_or_batch
     """
-    queryset = ProductBatch.objects.filter(
-        product__created_by=request.user.active_tenant
-    ).select_related('product').annotate(
-        total_stock=Coalesce(
-            Sum('stock_points__quantity'),
-            Value(0, output_field=DecimalField(max_digits=15, decimal_places=3)),
+    from django.db.models import DecimalField, Q, Sum, Value
+    from django.db.models.functions import Coalesce
+    queryset = (
+        ProductBatch.objects
+        .filter(product__created_by=request.user.active_tenant)
+        .select_related('product', 'product__meta', 'parent_batch')
+        .prefetch_related('stock_points__warehouse')
+        .annotate(
+            total_stock=Coalesce(
+                Sum('stock_points__quantity'),
+                Value(0, output_field=DecimalField(max_digits=15, decimal_places=3)),
+            )
         )
-    ).order_by('-created_at')
+        .order_by('-created_at')
+    )
     
     product_id = request.query_params.get('product')
     if product_id:
@@ -477,9 +574,7 @@ def batch_list(request):
 
     search = (request.query_params.get('search') or '').strip()
     if search:
-        queryset = queryset.filter(
-            Q(product__name__icontains=search) | Q(batch_number__icontains=search)
-        )
+        queryset = queryset.filter(Q(product__name__icontains=search) | Q(batch_number__icontains=search))
 
     from cenvoras.pagination import StandardResultsSetPagination
     paginator = StandardResultsSetPagination()
@@ -795,77 +890,140 @@ def shortage_report(request):
 @permission_classes([permissions.IsAuthenticated])
 def batch_split(request):
     """
-    Split a batch into two.
-    Body: { "batch_id": "uuid", "new_batch_number": "B001-1", "split_quantity": 50 }
-    Moves split_quantity from original batch to a new batch in same warehouses.
+    Split a batch into two atomically with date/policy validation and audit logging.
+    Body: { "batch_id": "uuid", "new_batch_number": "B001-1", "split_quantity": 50, ... }
     """
+    from decimal import InvalidOperation
+    from django.db import transaction
+    from django.utils.dateparse import parse_date
+
+    tenant = request.user.active_tenant
     batch_id = request.data.get('batch_id')
-    new_batch_number = request.data.get('new_batch_number', '').strip()
+    new_batch_number = (request.data.get('new_batch_number') or '').strip()
     raw_split_qty = request.data.get('split_quantity', 0)
     try:
         split_qty = to_qty(raw_split_qty)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, InvalidOperation):
         return Response({'error': 'split_quantity must be a valid integer.'}, status=status.HTTP_400_BAD_REQUEST)
-    manufacturing_date = request.data.get('manufacturing_date')
-    expiry_date = request.data.get('expiry_date')
+
+    manufacturing_date = request.data.get('manufacturing_date') or None
+    expiry_date = request.data.get('expiry_date') or None
     notes = request.data.get('notes')
+    reason = (request.data.get('reason') or '').strip()
+    quality_status = request.data.get('quality_status')
+    warehouse_id = request.data.get('warehouse_id') or None
 
     if not batch_id or not new_batch_number or split_qty <= 0:
         return Response({'error': 'batch_id, new_batch_number, and split_quantity (>0) are required.'},
                         status=status.HTTP_400_BAD_REQUEST)
 
-    try:
-        with transaction.atomic():
-            original = ProductBatch.objects.select_for_update().get(
-                id=batch_id,
-                product__created_by=request.user.active_tenant,
+    if quality_status and quality_status not in ('released', 'quarantine'):
+        return Response({'error': "quality_status must be 'released' or 'quarantine'."},
+                        status=status.HTTP_400_BAD_REQUEST)
+
+    parsed_mfg = parse_date(str(manufacturing_date)) if manufacturing_date else None
+    parsed_exp = parse_date(str(expiry_date)) if expiry_date else None
+    if manufacturing_date and parsed_mfg is None:
+        return Response({'error': 'Invalid manufacturing_date format (expected YYYY-MM-DD).'},
+                        status=status.HTTP_400_BAD_REQUEST)
+    if expiry_date and parsed_exp is None:
+        return Response({'error': 'Invalid expiry_date format (expected YYYY-MM-DD).'},
+                        status=status.HTTP_400_BAD_REQUEST)
+
+    with transaction.atomic():
+        try:
+            original = ProductBatch.objects.select_related('product', 'product__meta').get(
+                id=batch_id, product__created_by=tenant
+            )
+        except ProductBatch.DoesNotExist:
+            return Response({'error': 'Batch not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        if ProductBatch.objects.filter(product=original.product, batch_number__iexact=new_batch_number).exists():
+            return Response(
+                {'error': f"Batch number '{new_batch_number}' already exists for {original.product.name}."},
+                status=status.HTTP_400_BAD_REQUEST,
             )
 
-            # Check total stock in original batch
-            locked_points = list(original.stock_points.select_for_update().filter(quantity__gt=0).order_by('-quantity'))
-            total_stock = sum((sp.quantity for sp in locked_points), Decimal('0'))
-            if split_qty >= total_stock:
-                return Response({'error': f'Split quantity ({split_qty}) must be less than total stock ({total_stock}).'},
-                                status=status.HTTP_400_BAD_REQUEST)
+        effective_mfg = parsed_mfg if parsed_mfg is not None else original.manufacturing_date
+        effective_exp = parsed_exp if parsed_exp is not None else original.expiry_date
 
-            # Create new batch (preserve all pricing tiers)
-            new_batch = ProductBatch.objects.create(
-                product=original.product,
-                batch_number=new_batch_number,
-                expiry_date=expiry_date if expiry_date else original.expiry_date,
-                manufacturing_date=manufacturing_date if manufacturing_date else original.manufacturing_date,
-                notes=notes if notes else original.notes,
-                mrp=original.mrp,
-                cost_price=original.cost_price,
-                sale_price=original.sale_price,
-                rate_a=original.rate_a,
-                rate_b=original.rate_b,
-                rate_c=original.rate_c,
+        meta = getattr(original.product, 'meta', None)
+        if getattr(meta, 'require_batch_dates', False) and (not effective_mfg or not effective_exp):
+            return Response(
+                {'error': f"{original.product.name} requires both manufacturing_date and expiry_date."},
+                status=status.HTTP_400_BAD_REQUEST,
             )
 
-            # Distribute: take split_qty from stock points (first-come)
-            remaining = split_qty
-            for sp in locked_points:
-                if remaining <= 0:
-                    break
-                take = min(sp.quantity, remaining)
-                sp.quantity -= take
-                sp.save()
-                # Add to new batch in same warehouse
-                StockPoint.objects.create(warehouse=sp.warehouse, batch=new_batch, quantity=take)
-                remaining -= take
-    except ProductBatch.DoesNotExist:
-        return Response({'error': 'Batch not found.'}, status=status.HTTP_404_NOT_FOUND)
-    except IntegrityError:
-        return Response(
-            {'error': f'Batch "{new_batch_number}" already exists for this product.'},
-            status=status.HTTP_400_BAD_REQUEST,
+        if effective_mfg and effective_exp and effective_exp < effective_mfg:
+            return Response(
+                {'error': 'Expiry date cannot be earlier than manufacturing date.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        sp_qs = original.stock_points.select_for_update().filter(quantity__gt=0)
+        if warehouse_id:
+            sp_qs = sp_qs.filter(warehouse_id=warehouse_id)
+
+        total_stock = sp_qs.aggregate(total=Sum('quantity'))['total'] or 0
+        if split_qty >= total_stock:
+            return Response({'error': f'Split quantity ({split_qty}) must be less than total stock ({total_stock}).'},
+                            status=status.HTTP_400_BAD_REQUEST)
+
+        new_batch = ProductBatch.objects.create(
+            product=original.product,
+            batch_number=new_batch_number,
+            expiry_date=effective_exp,
+            manufacturing_date=effective_mfg,
+            notes=notes if notes else original.notes,
+            mrp=original.mrp,
+            cost_price=original.cost_price,
+            sale_price=original.sale_price,
+            rate_a=original.rate_a,
+            rate_b=original.rate_b,
+            rate_c=original.rate_c,
+            parent_batch=original,
+            quality_status=quality_status or original.quality_status,
+            split_reason=reason,
         )
+
+        remaining = split_qty
+        for sp in sp_qs.order_by('-quantity'):
+            if remaining <= 0:
+                break
+            take = min(to_qty(sp.quantity), remaining)
+            sp.quantity = to_qty(sp.quantity) - take
+            sp.save(update_fields=['quantity', 'last_updated'])
+            StockPoint.objects.create(warehouse=sp.warehouse, batch=new_batch, quantity=take)
+            remaining -= take
+
+        try:
+            from audit_log.models import AuditLog
+            AuditLog.objects.create(
+                tenant=tenant,
+                user=request.user,
+                user_email=getattr(request.user, 'email', '') or '',
+                action='SPLIT',
+                model_name='ProductBatch',
+                object_id=str(new_batch.id),
+                object_repr=f"{original.product.name}: {original.batch_number} -> {new_batch.batch_number}",
+                changes={
+                    'source_batch': original.batch_number,
+                    'new_batch': new_batch.batch_number,
+                    'split_quantity': str(split_qty),
+                    'source_remaining_total': str(to_qty(total_stock) - split_qty),
+                    'quality_status': new_batch.quality_status,
+                    'reason': reason,
+                },
+            )
+        except Exception:
+            pass
 
     return Response({
         'message': f'Split {split_qty} units from {original.batch_number} into {new_batch_number}.',
         'original_batch': str(original.id),
         'new_batch': str(new_batch.id),
+        'new_batch_number': new_batch.batch_number,
+        'quality_status': new_batch.quality_status,
     }, status=status.HTTP_201_CREATED)
 
 

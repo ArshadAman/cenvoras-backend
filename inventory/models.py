@@ -1,5 +1,7 @@
+import datetime
 import uuid
 from django.db import models
+from django.db.models import Q
 from django.core.validators import MinValueValidator
 from django.conf import settings
 
@@ -142,14 +144,39 @@ class Product(models.Model):
         return res
 
 class Warehouse(models.Model):
+    WAREHOUSE_TYPE_CHOICES = [
+        ('main', 'Main Warehouse'),
+        ('godown', 'Godown'),
+        ('store', 'Retail Store'),
+        ('cold_storage', 'Cold Storage'),
+        ('transit', 'Transit Hub'),
+    ]
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     name = models.CharField(max_length=100)
+    code = models.CharField(max_length=30, blank=True, default='')
     address = models.TextField(blank=True, null=True)
+    state = models.CharField(max_length=100, blank=True, default='')
+    contact_person = models.CharField(max_length=100, blank=True, default='')
+    phone = models.CharField(max_length=20, blank=True, default='')
+    email = models.EmailField(blank=True, default='')
+    warehouse_type = models.CharField(max_length=20, choices=WAREHOUSE_TYPE_CHOICES, default='godown')
     is_active = models.BooleanField(default=True)
+    archived_at = models.DateTimeField(null=True, blank=True)
+    archive_reason = models.TextField(blank=True, default='')
     gstin = models.CharField(max_length=15, blank=True, default='',
                              help_text="GSTIN this location is registered under; blank = the company GSTIN.")
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
     created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['created_by', 'code'],
+                condition=Q(code__gt=''),
+                name='uniq_warehouse_code_per_tenant',
+            )
+        ]
 
     def __str__(self):
         return self.name
@@ -169,6 +196,15 @@ class ProductBatch(models.Model):
     rate_b = models.DecimalField(max_digits=14, decimal_places=4, default=0, help_text="Marg Rate B (Semi-Wholesale / Sub-Stockist)")
     rate_c = models.DecimalField(max_digits=14, decimal_places=4, default=0, help_text="Marg Rate C (Hospital / Institutional)")
     notes = models.TextField(blank=True, null=True, help_text="Custom remarks for this batch")
+    parent_batch = models.ForeignKey(
+        'self', null=True, blank=True, on_delete=models.SET_NULL, related_name='child_batches',
+        help_text="Source batch if created via batch split",
+    )
+    quality_status = models.CharField(
+        max_length=20, default='released',
+        choices=[('released', 'Released'), ('quarantine', 'Quarantine')],
+    )
+    split_reason = models.CharField(max_length=255, blank=True, default='')
     
     is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -230,18 +266,36 @@ class StockPoint(models.Model):
         return f"{self.warehouse.name} - {self.batch.product.name} ({self.batch.batch_number}): {self.quantity}"
 
 class StockTransfer(models.Model):
+    CLASSIFICATION_CHOICES = [
+        ('intra_state', 'Intra-State (Same GSTIN)'),
+        ('inter_state', 'Inter-State (Same GSTIN)'),
+    ]
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     source_warehouse = models.ForeignKey(Warehouse, related_name='transfers_out', on_delete=models.PROTECT)
     destination_warehouse = models.ForeignKey(Warehouse, related_name='transfers_in', on_delete=models.PROTECT)
-    transfer_date = models.DateField(auto_now_add=True)
+    transfer_date = models.DateField(default=datetime.date.today)
     status = models.CharField(max_length=20, default='completed', choices=[('pending', 'Pending'), ('completed', 'Completed')])
     notes = models.TextField(blank=True, null=True)
+    reason = models.CharField(max_length=255, blank=True, default='')
+    reference_no = models.CharField(max_length=64, blank=True, default='')
+    transfer_classification = models.CharField(max_length=20, choices=CLASSIFICATION_CHOICES, default='intra_state')
+    idempotency_key = models.CharField(max_length=64, blank=True, default='')
     # UAT P1 #15: same-GSTIN transfer = delivery challan at weighted-average cost, no GST.
     challan_number = models.CharField(max_length=30, blank=True, default='')
     total_value = models.DecimalField(max_digits=14, decimal_places=2, default=0)
     
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
     created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['created_by', 'idempotency_key'],
+                condition=Q(idempotency_key__gt=''),
+                name='uniq_transfer_idempotency_per_tenant',
+            )
+        ]
 
     def __str__(self):
         return f"Transfer {self.id} ({self.source_warehouse} -> {self.destination_warehouse})"

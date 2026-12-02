@@ -56,6 +56,10 @@ class ProductMeta(models.Model):
     temperature = models.CharField(max_length=50, blank=True, null=True, help_text="Required storage temperature (e.g., '2-8 °C')")
     storage_condition = models.CharField(max_length=150, blank=True, null=True, help_text="Specific storage conditions (e.g., 'Store in a cool, dry place')")
 
+    # Batch / Lot Control Policy
+    track_batches = models.BooleanField(default=False, help_text="Require explicit batch selection on stock movements")
+    require_batch_dates = models.BooleanField(default=False, help_text="Require manufacturing and expiry dates on batch creation/split")
+
     
     def save(self, *args, **kwargs):
         if self.barcode == '':

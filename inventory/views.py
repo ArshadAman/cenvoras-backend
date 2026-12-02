@@ -15,9 +15,9 @@ from rest_framework.decorators import api_view, permission_classes
 from django.http import HttpResponse
 from django.utils import timezone
 from datetime import timedelta
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from decimal import Decimal
-from django.db.models import Sum, F, Value, DecimalField
+from django.db.models import Q, Sum, F, Value, DecimalField
 from django.db.models.functions import Coalesce
 from cenvoras.cache_utils import CACHE_TTL_MEDIUM, cache_get_or_set, tenant_cache_key
 from .models import Product, Warehouse, StockPoint, StockTransfer, ProductBatch
@@ -446,24 +446,40 @@ class StockTransferDetailView(generics.RetrieveUpdateDestroyAPIView):
         if getattr(self, 'swagger_fake_view', False): return StockTransfer.objects.none()
         return StockTransfer.objects.filter(created_by=self.request.user.active_tenant)
 
+    def destroy(self, request, *args, **kwargs):
+        instance = self.get_object()
+        if instance.status == 'completed':
+            return Response(
+                {'error': 'Completed stock transfers cannot be deleted because stock and accounting journals are already posted. Create a reverse transfer instead.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return super().destroy(request, *args, **kwargs)
+
 @api_view(['GET'])
 @permission_classes([permissions.IsAuthenticated])
 def batch_list(request):
     """
     List product batches.
-    Optional filters: ?product=UUID &search=name
+    Optional filters: ?product=UUID &search=name_or_batch
     """
     queryset = ProductBatch.objects.filter(
         product__created_by=request.user.active_tenant
-    ).select_related('product').order_by('-created_at')
+    ).select_related('product').annotate(
+        total_stock=Coalesce(
+            Sum('stock_points__quantity'),
+            Value(0, output_field=DecimalField(max_digits=15, decimal_places=3)),
+        )
+    ).order_by('-created_at')
     
     product_id = request.query_params.get('product')
     if product_id:
         queryset = queryset.filter(product__id=product_id)
 
-    search = request.query_params.get('search', '')
+    search = (request.query_params.get('search') or '').strip()
     if search:
-        queryset = queryset.filter(product__name__icontains=search)
+        queryset = queryset.filter(
+            Q(product__name__icontains=search) | Q(batch_number__icontains=search)
+        )
 
     from cenvoras.pagination import StandardResultsSetPagination
     paginator = StandardResultsSetPagination()
@@ -799,39 +815,52 @@ def batch_split(request):
                         status=status.HTTP_400_BAD_REQUEST)
 
     try:
-        original = ProductBatch.objects.get(id=batch_id, product__created_by=request.user.active_tenant)
+        with transaction.atomic():
+            original = ProductBatch.objects.select_for_update().get(
+                id=batch_id,
+                product__created_by=request.user.active_tenant,
+            )
+
+            # Check total stock in original batch
+            locked_points = list(original.stock_points.select_for_update().filter(quantity__gt=0).order_by('-quantity'))
+            total_stock = sum((sp.quantity for sp in locked_points), Decimal('0'))
+            if split_qty >= total_stock:
+                return Response({'error': f'Split quantity ({split_qty}) must be less than total stock ({total_stock}).'},
+                                status=status.HTTP_400_BAD_REQUEST)
+
+            # Create new batch (preserve all pricing tiers)
+            new_batch = ProductBatch.objects.create(
+                product=original.product,
+                batch_number=new_batch_number,
+                expiry_date=expiry_date if expiry_date else original.expiry_date,
+                manufacturing_date=manufacturing_date if manufacturing_date else original.manufacturing_date,
+                notes=notes if notes else original.notes,
+                mrp=original.mrp,
+                cost_price=original.cost_price,
+                sale_price=original.sale_price,
+                rate_a=original.rate_a,
+                rate_b=original.rate_b,
+                rate_c=original.rate_c,
+            )
+
+            # Distribute: take split_qty from stock points (first-come)
+            remaining = split_qty
+            for sp in locked_points:
+                if remaining <= 0:
+                    break
+                take = min(sp.quantity, remaining)
+                sp.quantity -= take
+                sp.save()
+                # Add to new batch in same warehouse
+                StockPoint.objects.create(warehouse=sp.warehouse, batch=new_batch, quantity=take)
+                remaining -= take
     except ProductBatch.DoesNotExist:
         return Response({'error': 'Batch not found.'}, status=status.HTTP_404_NOT_FOUND)
-
-    # Check total stock in original batch
-    total_stock = original.stock_points.aggregate(total=Sum('quantity'))['total'] or 0
-    if split_qty >= total_stock:
-        return Response({'error': f'Split quantity ({split_qty}) must be less than total stock ({total_stock}).'},
-                        status=status.HTTP_400_BAD_REQUEST)
-
-    # Create new batch
-    new_batch = ProductBatch.objects.create(
-        product=original.product,
-        batch_number=new_batch_number,
-        expiry_date=expiry_date if expiry_date else original.expiry_date,
-        manufacturing_date=manufacturing_date if manufacturing_date else original.manufacturing_date,
-        notes=notes if notes else original.notes,
-        mrp=original.mrp,
-        cost_price=original.cost_price,
-        sale_price=original.sale_price,
-    )
-
-    # Distribute: take split_qty from stock points (first-come)
-    remaining = split_qty
-    for sp in original.stock_points.filter(quantity__gt=0).order_by('-quantity'):
-        if remaining <= 0:
-            break
-        take = min(sp.quantity, remaining)
-        sp.quantity -= take
-        sp.save()
-        # Add to new batch in same warehouse
-        StockPoint.objects.create(warehouse=sp.warehouse, batch=new_batch, quantity=take)
-        remaining -= take
+    except IntegrityError:
+        return Response(
+            {'error': f'Batch "{new_batch_number}" already exists for this product.'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
 
     return Response({
         'message': f'Split {split_qty} units from {original.batch_number} into {new_batch_number}.',

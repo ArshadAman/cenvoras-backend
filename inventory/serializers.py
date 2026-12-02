@@ -120,14 +120,22 @@ class WarehouseSerializer(serializers.ModelSerializer):
 
 class ProductBatchSerializer(serializers.ModelSerializer):
     product_name = serializers.CharField(source='product.name', read_only=True)
+    total_stock = serializers.SerializerMethodField()
     
     class Meta:
         model = ProductBatch
         fields = [
             'id', 'product', 'product_name', 'batch_number', 'expiry_date', 
             'manufacturing_date', 'mrp', 'cost_price', 'sale_price', 
-            'is_active', 'notes'
+            'is_active', 'notes', 'total_stock'
         ]
+
+    def get_total_stock(self, obj):
+        annotated = getattr(obj, 'total_stock', None)
+        if annotated is not None:
+            return float(annotated)
+        from django.db.models import Sum
+        return float(obj.stock_points.aggregate(total=Sum('quantity'))['total'] or 0)
 
 class StockPointSerializer(QuantityAsNumberMixin, serializers.ModelSerializer):
     warehouse_name = serializers.CharField(source='warehouse.name', read_only=True)

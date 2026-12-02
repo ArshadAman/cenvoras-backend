@@ -113,14 +113,23 @@ class ProductSerializer(QuantityAsNumberMixin, serializers.ModelSerializer):
         return instance
 
 class WarehouseSerializer(serializers.ModelSerializer):
+    total_quantity = serializers.SerializerMethodField()
+
     class Meta:
         model = Warehouse
         fields = [
             'id', 'name', 'code', 'address', 'state', 'contact_person',
             'phone', 'email', 'warehouse_type', 'gstin', 'is_active',
-            'archived_at', 'archive_reason', 'created_by', 'created_at',
+            'archived_at', 'archive_reason', 'total_quantity', 'created_by', 'created_at',
         ]
-        read_only_fields = ['id', 'archived_at', 'created_by', 'created_at']
+        read_only_fields = ['id', 'archived_at', 'total_quantity', 'created_by', 'created_at']
+
+    def get_total_quantity(self, obj):
+        annotated = getattr(obj, 'total_quantity', None)
+        if annotated is not None:
+            return float(annotated)
+        from django.db.models import Sum
+        return float(obj.stock_points.aggregate(t=Sum('quantity'))['t'] or 0)
 
     def validate(self, attrs):
         request = self.context.get('request')
@@ -236,6 +245,7 @@ class StockTransferSerializer(serializers.ModelSerializer):
     created_by = serializers.PrimaryKeyRelatedField(read_only=True)
     warnings = serializers.SerializerMethodField()
     transfer_date = serializers.DateField(required=False)
+    can_reverse = serializers.SerializerMethodField()
 
     class Meta:
         model = StockTransfer
@@ -244,10 +254,17 @@ class StockTransferSerializer(serializers.ModelSerializer):
             'destination_warehouse', 'destination_warehouse_name',
             'transfer_date', 'status', 'notes', 'reason', 'reference_no',
             'transfer_classification', 'idempotency_key',
+            'reversed_at', 'reversal_reason', 'can_reverse',
             'items', 'created_by',
             'challan_number', 'total_value', 'warnings',
         ]
-        read_only_fields = ['id', 'created_by', 'challan_number', 'total_value', 'transfer_classification']
+        read_only_fields = [
+            'id', 'created_by', 'challan_number', 'total_value',
+            'transfer_classification', 'reversed_at', 'reversal_reason', 'can_reverse',
+        ]
+
+    def get_can_reverse(self, obj):
+        return obj.status == 'completed'
 
     def get_warnings(self, obj):
         from .transfer_service import transfer_warnings

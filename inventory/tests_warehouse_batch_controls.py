@@ -268,3 +268,78 @@ class WarehouseBatchControlsTests(TestCase):
 
         gl = GeneralLedgerEntry.objects.filter(created_by=self.tenant, reference=res_tr1.data["challan_number"])
         self.assertEqual(gl.aggregate(d=Sum("debit"))["d"], gl.aggregate(c=Sum("credit"))["c"])
+
+    def test_transfer_reversal_restores_balances_and_blocks_consumed_or_double(self):
+        # Forward transfer: 15 pcs from Bhubaneswar -> Cuttack
+        res_tr = self.client.post(
+            "/api/inventory/transfers/",
+            {
+                "source_warehouse": str(self.wh_bbsr.id),
+                "destination_warehouse": str(self.wh_ctc.id),
+                "items": [{"product": str(self.product.id), "batch": str(self.batch.id), "quantity": 15}],
+            },
+            format="json",
+        )
+        self.assertEqual(res_tr.status_code, 201)
+        tr_id = res_tr.data["id"]
+
+        # Verify warehouse list exposes total_quantity
+        res_wh = self.client.get("/api/inventory/warehouses/")
+        self.assertEqual(res_wh.status_code, 200)
+        wh_rows = res_wh.data.get("results", res_wh.data)
+        ctc_row = next(w for w in wh_rows if w["id"] == str(self.wh_ctc.id))
+        self.assertEqual(ctc_row["total_quantity"], 15.0)
+
+        # Reverse transfer
+        res_rev = self.client.post(
+            f"/api/inventory/transfers/{tr_id}/reverse/",
+            {"reason": "Wrong destination"},
+            format="json",
+        )
+        self.assertEqual(res_rev.status_code, 200)
+        self.assertEqual(res_rev.data["status"], "reversed")
+        self.assertEqual(res_rev.data["reversal_reason"], "Wrong destination")
+        self.assertEqual(
+            StockPoint.objects.get(warehouse=self.wh_bbsr, batch=self.batch).quantity,
+            Decimal("40.000"),
+        )
+        self.assertEqual(
+            StockPoint.objects.get(warehouse=self.wh_ctc, batch=self.batch).quantity,
+            Decimal("0.000"),
+        )
+
+        # Double reversal rejected
+        res_double = self.client.post(
+            f"/api/inventory/transfers/{tr_id}/reverse/",
+            {"reason": "Again"},
+            format="json",
+        )
+        self.assertEqual(res_double.status_code, 400)
+
+        # Contra GL balanced
+        rev_ref = f"REV-{res_tr.data['challan_number']}"
+        contra = GeneralLedgerEntry.objects.filter(created_by=self.tenant, reference=rev_ref)
+        self.assertEqual(contra.count(), 2)
+        self.assertEqual(contra.aggregate(d=Sum("debit"))["d"], contra.aggregate(c=Sum("credit"))["c"])
+
+        # Reversal blocked (409) when destination stock was consumed
+        res_tr2 = self.client.post(
+            "/api/inventory/transfers/",
+            {
+                "source_warehouse": str(self.wh_bbsr.id),
+                "destination_warehouse": str(self.wh_ctc.id),
+                "items": [{"product": str(self.product.id), "batch": str(self.batch.id), "quantity": 10}],
+            },
+            format="json",
+        )
+        self.assertEqual(res_tr2.status_code, 201)
+        sp_ctc = StockPoint.objects.get(warehouse=self.wh_ctc, batch=self.batch)
+        sp_ctc.quantity = Decimal("4.000")
+        sp_ctc.save(update_fields=["quantity"])
+
+        res_blocked = self.client.post(
+            f"/api/inventory/transfers/{res_tr2.data['id']}/reverse/",
+            {"reason": "Cannot reverse consumed"},
+            format="json",
+        )
+        self.assertEqual(res_blocked.status_code, 409)

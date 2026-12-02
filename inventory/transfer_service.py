@@ -229,3 +229,112 @@ def post_transfer_journal(transfer, tenant, entered_by=None):
             description=f'Stock transfer {ref}: out of {transfer.source_warehouse.name} (WAC, no GST)',
             **common),
     ]
+
+
+def reverse_transfer(transfer_id, user, tenant, reason):
+    """
+    Atomically reverse a completed StockTransfer:
+    - Reject if not completed (prevents double reversal).
+    - Reject with 409-style error if destination no longer holds enough stock.
+    - Restore destination -> source StockPoints and reconcile Product.stock.
+    - Post contra GeneralLedgerEntry pair and write AuditLog.
+    """
+    from django.db import transaction
+    from django.utils import timezone
+    from ledger.models import GeneralLedgerEntry
+    from ledger.services import AccountingService
+    from .models import StockPoint, StockTransfer
+    from .stock_sync import reconcile_product_stock
+
+    reason = (reason or '').strip()
+    if not reason:
+        raise TransferError(['Reversal reason is required.'])
+
+    with transaction.atomic():
+        transfer = (
+            StockTransfer.objects
+            .select_for_update()
+            .select_related('source_warehouse', 'destination_warehouse')
+            .filter(pk=transfer_id, created_by=tenant)
+            .first()
+        )
+        if transfer is None:
+            raise LookupError('Stock transfer not found.')
+        if transfer.status != 'completed':
+            raise TransferError([f"Only completed transfers can be reversed (current status: {transfer.status})."])
+
+        items = list(transfer.items.select_related('product', 'batch').all())
+        for item in items:
+            dst_sp, _ = StockPoint.objects.select_for_update().get_or_create(
+                warehouse=transfer.destination_warehouse,
+                batch=item.batch,
+                defaults={'quantity': 0},
+            )
+            dst_qty = to_qty(dst_sp.quantity or 0)
+            req_qty = to_qty(item.quantity)
+            if dst_qty < req_qty:
+                raise TransferError([
+                    f"Cannot reverse: {item.product.name} ({item.batch.batch_number}) only has "
+                    f"{fmt_qty(dst_qty)} at {transfer.destination_warehouse.name}, need {fmt_qty(req_qty)}."
+                ])
+            dst_sp.quantity = dst_qty - req_qty
+            dst_sp.save(update_fields=['quantity', 'last_updated'])
+
+            src_sp, _ = StockPoint.objects.select_for_update().get_or_create(
+                warehouse=transfer.source_warehouse,
+                batch=item.batch,
+                defaults={'quantity': 0},
+            )
+            src_sp.quantity = to_qty(src_sp.quantity or 0) + req_qty
+            src_sp.save(update_fields=['quantity', 'last_updated'])
+            reconcile_product_stock(item.product, save=True)
+
+        value = Decimal(str(transfer.total_value or 0)).quantize(CENT)
+        if value > 0:
+            inv = AccountingService.get_or_create_default_accounts(tenant)['1300']
+            ref = f"REV-{transfer.challan_number or str(transfer.id)[:8]}"
+            common = dict(
+                date=timezone.localdate(),
+                account=inv,
+                reference=ref,
+                created_by=tenant,
+                entered_by=user,
+            )
+            GeneralLedgerEntry.objects.create(
+                debit=value, credit=0,
+                description=f'Reversal of {transfer.challan_number}: back into {transfer.source_warehouse.name}',
+                **common,
+            )
+            GeneralLedgerEntry.objects.create(
+                debit=0, credit=value,
+                description=f'Reversal of {transfer.challan_number}: out of {transfer.destination_warehouse.name}',
+                **common,
+            )
+
+        transfer.status = 'reversed'
+        transfer.reversed_at = timezone.now()
+        transfer.reversed_by = user
+        transfer.reversal_reason = reason
+        transfer.save(update_fields=['status', 'reversed_at', 'reversed_by', 'reversal_reason'])
+
+        try:
+            from audit_log.models import AuditLog
+            AuditLog.objects.create(
+                tenant=tenant,
+                user=user,
+                user_email=getattr(user, 'email', '') or '',
+                action='UPDATE',
+                model_name='StockTransfer',
+                object_id=str(transfer.id),
+                object_repr=f"Reversed {transfer.challan_number or transfer.id}",
+                changes={
+                    'status': {'old': 'completed', 'new': 'reversed'},
+                    'reason': reason,
+                    'challan_number': transfer.challan_number,
+                    'total_value': str(transfer.total_value),
+                },
+            )
+        except Exception:
+            pass
+
+        return transfer

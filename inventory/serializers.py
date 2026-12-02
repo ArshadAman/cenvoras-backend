@@ -224,7 +224,8 @@ class StockPointSerializer(QuantityAsNumberMixin, serializers.ModelSerializer):
         model = StockPoint
         fields = [
             'id', 'warehouse', 'warehouse_name', 'batch', 'batch_number', 
-            'expiry_date', 'quality_status', 'quantity', 'product_name', 'product_id'
+            'expiry_date', 'quality_status', 'quantity', 'product_name', 'product_id',
+            'last_updated',
         ]
 
 class StockTransferItemSerializer(UQCQuantityMixin, serializers.ModelSerializer):

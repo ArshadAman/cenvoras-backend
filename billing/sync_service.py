@@ -6,26 +6,27 @@ from django.db.models import F
 
 logger = logging.getLogger(__name__)
 
-# Thread-local storage for preventing recursion loops during cross-document synchronization
-_sync_state = threading.local()
 
-def _get_visited_set():
-    if not hasattr(_sync_state, 'visited'):
-        _sync_state.visited = set()
-    return _sync_state.visited
+class ChallanStockConfirmationRequired(Exception):
+    """Raised when a challan-converted invoice reduces qty below challan qty without confirmation."""
 
-def _doc_key(doc):
-    return f"{doc.__class__.__name__}_{str(doc.pk)}"
+    def __init__(self, warnings, message=None):
+        self.warnings = warnings
+        self.message = message or (
+            "Invoice quantity is less than the linked Delivery Challan quantity. "
+            "Please confirm to add the difference back to stock."
+        )
+        super().__init__(self.message)
 
 
 class DocumentSyncService:
     """
-    Centralized Bidirectional Synchronization Engine for billing documents:
-    Quotation <--> SalesOrder <--> DeliveryChallan <--> SalesInvoice
-    SalesOrder --> PurchaseOrder
+    Document item management and calculation service for billing documents.
 
-    Propagates item alterations (quantity, price, discount, tax), additions,
-    and deletions forward and backward through connected document trees.
+    Converted documents are isolated from each other: editing a converted
+    document never alters the source document's content (items, quantities,
+    prices, or totals), and editing a source document never overwrites
+    already-converted documents.
     """
 
     @classmethod
@@ -221,22 +222,20 @@ class DocumentSyncService:
     def sync_document_items(cls, document, incoming_items_data, user=None):
         """
         Updates document items using a diff algorithm (Update, Delete, Add)
-        instead of blindly deleting and recreating, preserving row IDs and
-        source_item_id relationships.
-        Then propagates the changes across the entire connected document network.
+        preserving row IDs and source_item_id relationships, without propagating
+        content edits to upstream or downstream converted documents.
         """
-        visited = _get_visited_set()
-        d_key = _doc_key(document)
-        is_root = d_key not in visited
-
-        if is_root:
-            visited.clear()
-            visited.add(d_key)
-
-        from inventory.models import Product, ProductBatch
+        from inventory.models import Product
+        from billing.models import SalesInvoice
+        from billing.models_sidecar import DeliveryChallan
 
         if hasattr(document, '_prefetched_objects_cache'):
             document._prefetched_objects_cache.clear()
+
+        is_challan_invoice = isinstance(document, SalesInvoice) and (
+            getattr(document, 'is_challan_converted', False)
+            or document.source_delivery_challans.exists()
+        )
 
         existing_items = list(document.items.all())
         existing_by_id = {str(item.id): item for item in existing_items}
@@ -279,10 +278,6 @@ class DocumentSyncService:
 
         to_delete = [item for item in existing_items if str(item.id) not in matched_existing_ids]
 
-        updated_items = []
-        deleted_items = []
-        created_items = []
-
         # 1. Apply Updates
         for item, new_data in to_update:
             old_qty = getattr(item, 'quantity', 0)
@@ -322,7 +317,6 @@ class DocumentSyncService:
             )
 
             # Stock adjustments if document manages stock directly (e.g. DeliveryChallan)
-            from billing.models_sidecar import DeliveryChallan
             if isinstance(document, DeliveryChallan) and item.product_id:
                 new_qty = (item.quantity or 0) + (getattr(item, 'free_quantity', 0) or 0)
                 delta = new_qty - (old_qty + old_free_qty)
@@ -336,11 +330,9 @@ class DocumentSyncService:
                         StockPoint.objects.filter(pk=sp.pk).update(quantity=F('quantity') - delta)
 
             item.save()
-            updated_items.append(item)
 
         # 2. Apply Deletions
         for item in to_delete:
-            from billing.models_sidecar import DeliveryChallan
             if isinstance(document, DeliveryChallan) and item.product_id:
                 restore_qty = (item.quantity or 0) + (getattr(item, 'free_quantity', 0) or 0)
                 if restore_qty > 0:
@@ -352,11 +344,6 @@ class DocumentSyncService:
                         )
                         StockPoint.objects.filter(pk=sp.pk).update(quantity=F('quantity') + restore_qty)
 
-            deleted_items.append({
-                'id': str(item.id),
-                'source_item_id': str(getattr(item, 'source_item_id', '')) or None,
-                'product_id': item.product_id if getattr(item, 'product_id', None) else None,
-            })
             item.delete()
 
         # 3. Apply Creations
@@ -371,6 +358,7 @@ class DocumentSyncService:
             clean_data.pop('confirm_create_product', None)
             clean_data.pop('fulfillment_status', None)
             clean_data.pop('pending_quantity', None)
+            clean_data.pop('skip_stock_deduction', None)
 
             # Resolve product
             prod_val = clean_data.get('product')
@@ -408,6 +396,9 @@ class DocumentSyncService:
             else:
                 clean_data.pop('sort_order', None)
 
+            if is_challan_invoice and hasattr(ItemModel, 'skip_stock_deduction'):
+                clean_data['skip_stock_deduction'] = True
+
             # Determine FK field name for document (order, challan, sales_invoice, etc.)
             fk_field = None
             for field in ItemModel._meta.fields:
@@ -420,7 +411,6 @@ class DocumentSyncService:
 
             created_item = ItemModel.objects.create(**clean_data)
 
-            from billing.models_sidecar import DeliveryChallan
             if isinstance(document, DeliveryChallan) and created_item.product_id:
                 deduct_qty = (created_item.quantity or 0) + (getattr(created_item, 'free_quantity', 0) or 0)
                 if deduct_qty > 0:
@@ -432,255 +422,212 @@ class DocumentSyncService:
                         )
                         StockPoint.objects.filter(pk=sp.pk).update(quantity=F('quantity') - deduct_qty)
 
-            created_items.append(created_item)
-
         # 4. Recalculate Document Total
         cls.recalculate_document_total(document)
 
-        # 5. Propagate changes across connected documents
-        cls._propagate_changes(document, updated_items, deleted_items, created_items)
-
-        if is_root:
-            visited.clear()
+        # 5. Converted documents remain isolated; only update SalesOrder dispatch metrics on DeliveryChallan edits
+        if isinstance(document, DeliveryChallan) and getattr(document, 'sales_order_id', None):
+            cls.reconcile_sales_order_dispatched_state(document.sales_order, tenant=document.created_by)
 
         return document
 
-    @classmethod
-    def _propagate_changes(cls, document, updated_items, deleted_items, created_items):
-        """Recursively propagates row changes to upstream and downstream documents."""
-        visited = _get_visited_set()
-        connections = cls.get_connected_documents(document)
-        from billing.models_sidecar import Quotation, DeliveryChallan
-
-        for target in connections['upstream'] + connections['downstream']:
-            t_key = _doc_key(target)
-            if t_key in visited:
-                continue
-
-            # Quotations must never cascade changes into DeliveryChallans (stock is only touched by DeliveryChallan itself)
-            if isinstance(document, Quotation) and isinstance(target, DeliveryChallan):
-                continue
-
-            visited.add(t_key)
-
-            is_target_upstream = target in connections['upstream']
-            cls._sync_target_document(document, target, updated_items, deleted_items, created_items, is_upstream=is_target_upstream)
+    @staticmethod
+    def _effective_item_qty(quantity, free_quantity, unit, product):
+        qty = Decimal(str(quantity or 0)) + Decimal(str(free_quantity or 0))
+        if product and getattr(product, 'secondary_unit', None) and unit == product.secondary_unit:
+            qty = qty * Decimal(str(getattr(product, 'conversion_factor', None) or 1))
+        return qty
 
     @classmethod
-    def _sync_target_document(cls, source_doc, target_doc, updated_items, deleted_items, created_items, is_upstream=False):
-        """Synchronizes item changes from source_doc into target_doc."""
-        from inventory.models import Product
-        from billing.models import PurchaseOrder
-        from billing.models_sidecar import DeliveryChallan, SalesOrder, Quotation
-        target_items = list(target_doc.items.all())
-
-        # 1. Propagate Updates
-        for item in updated_items:
-            matching_target_item = None
-            if is_upstream:
-                # Upstream target has item whose ID == item.source_item_id
-                if getattr(item, 'source_item_id', None):
-                    matching_target_item = next((ti for ti in target_items if str(ti.id) == str(item.source_item_id)), None)
-            else:
-                # Downstream target has item whose source_item_id == item.id
-                matching_target_item = next((ti for ti in target_items if getattr(ti, 'source_item_id', None) == str(item.id)), None)
-
-            # Fallback matching by product if source_item_id wasn't set yet
-            if not matching_target_item and item.product_id:
-                same_prod = [ti for ti in target_items if ti.product_id == item.product_id]
-                if len(same_prod) == 1:
-                    matching_target_item = same_prod[0]
-                    # Link them up for future edits
-                    if is_upstream and hasattr(item, 'source_item_id'):
-                        item.source_item_id = str(matching_target_item.id)
-                        item.save(update_fields=['source_item_id'])
-                    elif not is_upstream and hasattr(matching_target_item, 'source_item_id'):
-                        matching_target_item.source_item_id = str(item.id)
-                        matching_target_item.save(update_fields=['source_item_id'])
-
-            from billing.models import PurchaseOrder
-            from billing.models_sidecar import SalesOrder
-            is_po_sync = isinstance(target_doc, PurchaseOrder) or isinstance(source_doc, PurchaseOrder)
-            is_dc_to_so_upstream = isinstance(source_doc, DeliveryChallan) and isinstance(target_doc, SalesOrder) and is_upstream
-            is_so_to_quotation_upstream = is_upstream and isinstance(target_doc, Quotation)
-
-            if matching_target_item:
-                old_t_qty = getattr(matching_target_item, 'quantity', 0)
-                if is_so_to_quotation_upstream:
-                    # Quotations are original historical quotes; never overwrite their quantities or prices from downstream orders
-                    pass
-                elif is_dc_to_so_upstream:
-                    # When editing a Delivery Challan linked to a Sales Order:
-                    # Do NOT overwrite matching_target_item.quantity (the original ordered quantity)!
-                    # Instead, adjust dispatched_quantity by delta = item.quantity - old_dispatched_for_this_challan
-                    # matching_target_item.dispatched_quantity will be recalculated or adjusted.
-                    pass
-                else:
-                    matching_target_item.quantity = item.quantity
-                    if hasattr(matching_target_item, 'free_quantity') and hasattr(item, 'free_quantity'):
-                        matching_target_item.free_quantity = item.free_quantity
-                    if not is_po_sync:
-                        matching_target_item.price = item.price
-                        matching_target_item.discount = item.discount
-                        matching_target_item.tax = item.tax
-                    matching_target_item.amount = cls.calculate_line_amount(
-                        matching_target_item.quantity,
-                        matching_target_item.price,
-                        matching_target_item.discount,
-                        matching_target_item.tax
-                    )
-                    if hasattr(matching_target_item, 'unit') and hasattr(item, 'unit'):
-                        matching_target_item.unit = item.unit
-                    if hasattr(matching_target_item, 'description') and hasattr(item, 'description'):
-                        matching_target_item.description = item.description
-
-                    # Stock adjustment for DeliveryChallan target
-                    if isinstance(target_doc, DeliveryChallan) and matching_target_item.product_id:
-                        delta = matching_target_item.quantity - old_t_qty
-                        if delta != 0:
-                            Product.objects.filter(pk=matching_target_item.product_id).update(stock=F('stock') - delta)
-
-                    matching_target_item.save()
-
-        # 2. Propagate Deletions
-        for del_info in deleted_items:
-            del_id = del_info['id']
-            del_source_id = del_info.get('source_item_id')
-            del_prod_id = del_info.get('product_id')
-
-            matching_target_item = None
-            if is_upstream and del_source_id:
-                matching_target_item = next((ti for ti in target_items if str(ti.id) == str(del_source_id)), None)
-            elif not is_upstream:
-                matching_target_item = next((ti for ti in target_items if getattr(ti, 'source_item_id', None) == str(del_id)), None)
-
-            if not matching_target_item and del_prod_id:
-                same_prod = [ti for ti in target_items if ti.product_id == del_prod_id]
-                if len(same_prod) == 1:
-                    matching_target_item = same_prod[0]
-
-            if matching_target_item:
-                from billing.models_sidecar import DeliveryChallan, SalesOrder, Quotation
-                is_dc_to_so_upstream = isinstance(source_doc, DeliveryChallan) and isinstance(target_doc, SalesOrder) and is_upstream
-                if is_upstream and isinstance(target_doc, Quotation):
-                    # Never delete items from an original Quotation when deleted downstream
-                    pass
-                elif is_dc_to_so_upstream:
-                    # Deleting an item from a challan does NOT delete the item from the sales order!
-                    # The sales order line remains, but dispatched_quantity will be recomputed below.
-                    pass
-                else:
-                    if isinstance(target_doc, DeliveryChallan) and matching_target_item.product_id:
-                        restore_qty = (matching_target_item.quantity or 0) + (getattr(matching_target_item, 'free_quantity', 0) or 0)
-                        if restore_qty > 0:
-                            Product.objects.filter(pk=matching_target_item.product_id).update(stock=F('stock') + restore_qty)
-
-                    matching_target_item.delete()
-
-        # 3. Propagate Additions
-        TargetItemModel = target_doc.items.model
-        from billing.models_sidecar import DeliveryChallan, SalesOrder, Quotation
-        is_dc_to_so_upstream = isinstance(source_doc, DeliveryChallan) and isinstance(target_doc, SalesOrder) and is_upstream
-        is_so_to_quotation_upstream = is_upstream and isinstance(target_doc, Quotation)
-
-        if not is_dc_to_so_upstream and not is_so_to_quotation_upstream:
-            for item in created_items:
-                # Check if target already has this item
-                already_exists = False
-                if is_upstream:
-                    already_exists = any(str(ti.id) == getattr(item, 'source_item_id', None) for ti in target_items)
-                else:
-                    already_exists = any(getattr(ti, 'source_item_id', None) == str(item.id) for ti in target_items)
-
-                if not already_exists:
-                    is_note = getattr(item, 'row_type', 'item') == 'note' or not item.product
-                    if isinstance(target_doc, PurchaseOrder):
-                        if is_note:
-                            continue
-                        cost_price = getattr(item.product, 'price', None) or getattr(item.product, 'cost_price', None) or item.price
-                        item_price = cost_price
-                        item_discount = Decimal('0.00')
-                    else:
-                        item_price = item.price
-                        item_discount = item.discount
-
-                    item_data = {
-                        'product': item.product,
-                        'quantity': 0 if is_note else item.quantity,
-                        'price': Decimal('0.00') if is_note else item_price,
-                        'discount': Decimal('0.00') if is_note else item_discount,
-                        'tax': Decimal('0.00') if is_note else item.tax,
-                        'amount': Decimal('0.00') if is_note else cls.calculate_line_amount(item.quantity, item_price, item_discount, item.tax),
-                        'unit': getattr(item, 'unit', 'pcs') or 'pcs',
-                        'description': getattr(item, 'description', '') or '',
+    def get_challan_item_totals(cls, invoice):
+        """Returns aggregated effective quantities per product across all linked DeliveryChallans."""
+        totals = {}
+        challans = list(invoice.source_delivery_challans.prefetch_related('items__product'))
+        for challan in challans:
+            for item in challan.items.all():
+                if getattr(item, 'row_type', 'item') == 'note' or not item.product_id:
+                    continue
+                pid = str(item.product_id)
+                eff = cls._effective_item_qty(item.quantity, getattr(item, 'free_quantity', 0), item.unit, item.product)
+                if pid not in totals:
+                    totals[pid] = {
+                        'product_id': pid,
+                        'product_name': item.product.name if item.product else pid,
+                        'quantity': Decimal('0'),
                     }
-                    if hasattr(TargetItemModel, 'free_quantity'):
-                        item_data['free_quantity'] = getattr(item, 'free_quantity', 0) or 0
-                    if hasattr(TargetItemModel, 'batch'):
-                        item_data['batch'] = getattr(item, 'batch', None)
-                    if hasattr(TargetItemModel, 'hsn_sac_code'):
-                        item_data['hsn_sac_code'] = getattr(item, 'hsn_sac_code', '') or ''
-                    if hasattr(TargetItemModel, 'row_type'):
-                        item_data['row_type'] = getattr(item, 'row_type', 'item') or 'item'
+                totals[pid]['quantity'] += eff
+        return totals
 
-                    if not is_upstream and hasattr(TargetItemModel, 'source_item_id'):
-                        item_data['source_item_id'] = str(item.id)
+    @classmethod
+    def reconcile_challan_invoice_stock(
+        cls,
+        invoice,
+        incoming_items=None,
+        confirm_stock_reduction=False,
+        dry_run=False,
+    ):
+        """
+        Reconciles stock differences between linked DeliveryChallan(s) and a converted SalesInvoice
+        aggregated per product (supporting consolidation of duplicate lines from multiple challans).
+        - If invoice qty == challan qty: no stock impact.
+        - If invoice qty > challan qty: deducts extra difference from Product stock.
+        - If invoice qty < challan qty: raises ChallanStockConfirmationRequired unless confirmed,
+          then restores the difference to Product stock.
+        """
+        from inventory.models import Product, StockPoint
+        from billing.models import SalesInvoice
 
-                    fk_field = None
-                    for field in TargetItemModel._meta.fields:
-                        if field.is_relation and isinstance(target_doc, field.related_model):
-                            fk_field = field.name
-                            break
+        if not (getattr(invoice, 'is_challan_converted', False) or invoice.source_delivery_challans.exists()):
+            return []
+        if getattr(invoice, 'status', None) == 'draft':
+            return []
 
-                    if fk_field:
-                        item_data[fk_field] = target_doc
+        challan_totals = cls.get_challan_item_totals(invoice)
+        invoice_totals = {}
+        invoice_batches = {}  # pid -> set of batch_ids
 
-                    new_target_item = TargetItemModel.objects.create(**item_data)
+        if incoming_items is not None:
+            raw_prod_refs = []
+            for entry in incoming_items:
+                if (entry.get('row_type') or 'item') == 'note':
+                    continue
+                p_val = entry.get('product')
+                if p_val:
+                    raw_prod_refs.append(getattr(p_val, 'id', None) or p_val)
+            products_by_id = {
+                str(p.id): p for p in Product.objects.filter(id__in=[r for r in raw_prod_refs if r])
+            } if raw_prod_refs else {}
+            for entry in incoming_items:
+                if (entry.get('row_type') or 'item') == 'note':
+                    continue
+                p_val = entry.get('product')
+                if not p_val:
+                    continue
+                pid = str(getattr(p_val, 'id', None) or p_val)
+                prod = p_val if hasattr(p_val, 'secondary_unit') else products_by_id.get(pid)
+                eff = cls._effective_item_qty(
+                    entry.get('quantity', 0),
+                    entry.get('free_quantity', 0),
+                    entry.get('unit'),
+                    prod,
+                )
+                if pid not in invoice_totals:
+                    invoice_totals[pid] = {
+                        'product_name': getattr(prod, 'name', None) or pid,
+                        'quantity': Decimal('0'),
+                    }
+                invoice_totals[pid]['quantity'] += eff
+                b_val = entry.get('batch')
+                b_id = getattr(b_val, 'id', None) or b_val
+                if b_id:
+                    invoice_batches.setdefault(pid, set()).add(str(b_id))
+        else:
+            for item in invoice.items.select_related('product').all():
+                if getattr(item, 'row_type', 'item') == 'note' or not item.product_id:
+                    continue
+                pid = str(item.product_id)
+                eff = cls._effective_item_qty(item.quantity, getattr(item, 'free_quantity', 0), item.unit, item.product)
+                if pid not in invoice_totals:
+                    invoice_totals[pid] = {
+                        'product_name': item.product.name if item.product else pid,
+                        'quantity': Decimal('0'),
+                    }
+                invoice_totals[pid]['quantity'] += eff
+                if getattr(item, 'batch_id', None):
+                    invoice_batches.setdefault(pid, set()).add(str(item.batch_id))
 
-                    # If we created upstream, link backward
-                    if is_upstream and hasattr(item, 'source_item_id'):
-                        item.source_item_id = str(new_target_item.id)
-                        item.save(update_fields=['source_item_id'])
+        prev_applied_map = dict(getattr(invoice, 'challan_stock_applied', None) or {})
+        all_pids = sorted(set(challan_totals.keys()) | set(invoice_totals.keys()) | set(prev_applied_map.keys()))
 
-                    # Stock adjustment for DeliveryChallan target
-                    from billing.models_sidecar import DeliveryChallan
-                    if isinstance(target_doc, DeliveryChallan) and new_target_item.product_id:
-                        deduct_qty = (new_target_item.quantity or 0) + (getattr(new_target_item, 'free_quantity', 0) or 0)
-                        if deduct_qty > 0:
-                            Product.objects.filter(pk=new_target_item.product_id).update(stock=F('stock') - deduct_qty)
+        warnings = []
+        deltas = []
+        new_applied = {}
 
-        # If target is SalesOrder and source is DeliveryChallan, re-evaluate dispatched quantities & stage
-        if is_dc_to_so_upstream:
-            from billing.models_sidecar import DeliveryChallanItem
-            from django.db.models import Sum, Q, Count
-            # 1. Recompute dispatched_quantity for each item in target_doc from all linked non-cancelled DeliveryChallans
-            so_items = list(target_doc.items.all())
-            challan_items_agg = DeliveryChallanItem.objects.filter(
-                challan__sales_order=target_doc,
-                challan__status__in=['open', 'billed', 'dispatched', 'delivered']
-            ).exclude(challan__status='cancelled').values('source_item_id').annotate(
-                total_dispatched=Sum('quantity')
+        for pid in all_pids:
+            challan_qty = challan_totals[pid]['quantity'] if pid in challan_totals else Decimal('0')
+            inv_qty = invoice_totals[pid]['quantity'] if pid in invoice_totals else Decimal('0')
+            target_applied = inv_qty - challan_qty
+            prev_applied = Decimal(str(prev_applied_map.get(pid) or '0'))
+            delta = target_applied - prev_applied
+
+            prod_name = (
+                (invoice_totals.get(pid) or {}).get('product_name')
+                or (challan_totals.get(pid) or {}).get('product_name')
+                or pid
             )
-            dispatched_map = {str(row['source_item_id']): (row['total_dispatched'] or 0) for row in challan_items_agg if row['source_item_id']}
 
-            for so_item in so_items:
-                calc_qty = dispatched_map.get(str(so_item.id), 0)
-                if so_item.dispatched_quantity != calc_qty:
-                    so_item.dispatched_quantity = calc_qty
-                    so_item.save(update_fields=['dispatched_quantity'])
+            if inv_qty < challan_qty and target_applied < prev_applied:
+                warnings.append({
+                    'product_id': pid,
+                    'product_name': prod_name,
+                    'challan_qty': float(challan_qty),
+                    'invoice_qty': float(inv_qty),
+                    'difference': float(challan_qty - inv_qty),
+                    'stock_restore_qty': float(prev_applied - target_applied),
+                })
 
-            # 2. Recalculate SalesOrder stage
-            all_fulfilled = len(so_items) > 0 and all(i.is_fulfilled for i in so_items)
-            any_dispatched = any((i.dispatched_quantity or 0) > 0 for i in so_items)
-            target_doc.stage = 'completed' if all_fulfilled else ('shipped' if any_dispatched else 'new')
-            target_doc.save(update_fields=['stage'])
+            if target_applied != 0:
+                new_applied[pid] = str(target_applied)
+            if delta != 0:
+                deltas.append((pid, delta))
 
-        # Recalculate target total
-        cls.recalculate_document_total(target_doc)
+        if warnings and not confirm_stock_reduction:
+            raise ChallanStockConfirmationRequired(warnings)
 
-        # Continue propagating through target's connections (except Quotation, which is an immutable historical quote)
-        if not isinstance(target_doc, Quotation):
-            cls._propagate_changes(target_doc, updated_items, deleted_items, created_items)
+        if dry_run:
+            return warnings
+
+        warehouse_id = getattr(invoice, 'warehouse_id', None)
+        for pid, delta in deltas:
+            Product.objects.filter(pk=pid).update(stock=F('stock') - delta)
+            batch_ids = invoice_batches.get(pid) or set()
+            if warehouse_id and len(batch_ids) == 1:
+                batch_id = next(iter(batch_ids))
+                sp, _ = StockPoint.objects.get_or_create(
+                    batch_id=batch_id, warehouse_id=warehouse_id, defaults={'quantity': 0}
+                )
+                StockPoint.objects.filter(pk=sp.pk).update(quantity=F('quantity') - delta)
+
+        invoice.challan_stock_applied = new_applied
+        invoice.is_challan_converted = True
+        SalesInvoice.objects.filter(pk=invoice.pk).update(
+            challan_stock_applied=new_applied,
+            is_challan_converted=True,
+        )
+        return warnings
+
+    @classmethod
+    def revert_challan_invoice_stock(cls, invoice):
+        """Reverses any net stock adjustment applied by a challan-converted SalesInvoice on deletion."""
+        from inventory.models import Product, StockPoint
+
+        if getattr(invoice, 'status', None) == 'draft':
+            return
+        applied_map = getattr(invoice, 'challan_stock_applied', None) or {}
+        if not applied_map:
+            return
+
+        warehouse_id = getattr(invoice, 'warehouse_id', None)
+        batches_by_pid = {}
+        if warehouse_id:
+            for item in invoice.items.all():
+                if getattr(item, 'product_id', None) and getattr(item, 'batch_id', None):
+                    batches_by_pid.setdefault(str(item.product_id), set()).add(str(item.batch_id))
+
+        for pid, val_str in applied_map.items():
+            try:
+                applied = Decimal(str(val_str or '0'))
+            except Exception:
+                applied = Decimal('0')
+            if applied != 0:
+                Product.objects.filter(pk=pid).update(stock=F('stock') + applied)
+                batch_ids = batches_by_pid.get(str(pid)) or set()
+                if warehouse_id and len(batch_ids) == 1:
+                    batch_id = next(iter(batch_ids))
+                    sp, _ = StockPoint.objects.get_or_create(
+                        batch_id=batch_id, warehouse_id=warehouse_id, defaults={'quantity': 0}
+                    )
+                    StockPoint.objects.filter(pk=sp.pk).update(quantity=F('quantity') + applied)
 
     @classmethod
     def reconcile_sales_order_dispatched_state(cls, order_or_orders, tenant=None):
@@ -691,7 +638,7 @@ class DocumentSyncService:
         """
         from billing.models_sidecar import SalesOrder, SalesOrderItem, DeliveryChallanItem
         from billing.models import SalesInvoiceItem
-        from django.db.models import Sum
+        from django.db.models import Sum, Q
 
         if not order_or_orders:
             return
@@ -721,18 +668,20 @@ class DocumentSyncService:
 
         # 2. Also check if any order was directly invoiced (without DeliveryChallan)
         order_numbers = [o.order_number for o in orders if getattr(o, 'order_number', None)]
+        inv_q = Q(sales_invoice__source_sales_order_id__in=order_ids)
         if order_numbers:
-            inv_filter = {'sales_invoice__created_by': tenant} if tenant else {}
-            direct_inv_agg = SalesInvoiceItem.objects.filter(
-                sales_invoice__po_number__in=order_numbers,
-                **inv_filter
-            ).values('source_item_id').annotate(
-                total_invoiced=Sum('quantity')
-            )
-            for row in direct_inv_agg:
-                s_id = str(row['source_item_id']) if row.get('source_item_id') else None
-                if s_id:
-                    dispatched_map[s_id] = max(dispatched_map.get(s_id, 0), row['total_invoiced'] or 0)
+            inv_q |= Q(sales_invoice__po_number__in=order_numbers)
+        inv_filter = {'sales_invoice__created_by': tenant} if tenant else {}
+        direct_inv_agg = SalesInvoiceItem.objects.filter(
+            inv_q,
+            **inv_filter
+        ).values('source_item_id').annotate(
+            total_invoiced=Sum('quantity')
+        )
+        for row in direct_inv_agg:
+            s_id = str(row['source_item_id']) if row.get('source_item_id') else None
+            if s_id:
+                dispatched_map[s_id] = max(dispatched_map.get(s_id, 0), row['total_invoiced'] or 0)
 
         # 3. Fetch all items for these orders and check for discrepancies
         items_to_update = []

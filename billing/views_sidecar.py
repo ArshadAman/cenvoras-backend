@@ -288,6 +288,7 @@ def convert_order_to_invoice(request, pk):
                 additional_charges=order.additional_charges or [],
                 total_amount=Decimal('0.00'),
                 status='final',
+                is_challan_converted=bool(is_post_delivery_invoicing or has_linked_challans),
             )
             # Negative / zero stock must never block SO→invoice conversion
             invoice._skip_stock_deduction = False
@@ -362,6 +363,7 @@ def convert_order_to_invoice(request, pk):
                     hsn_sac_code=r_item.get('hsn_sac_code') or '',
                     source_item_id=str(r_item['order_item'].id) if r_item.get('order_item') else None,
                     sort_order=idx,
+                    skip_stock_deduction=bool(is_post_delivery_invoicing or has_linked_challans),
                 )
                 if is_post_delivery_invoicing or has_linked_challans:
                     inv_item._skip_stock_deduction = True
@@ -388,6 +390,7 @@ def convert_order_to_invoice(request, pk):
                         discount=Decimal('0.00'),
                         hsn_sac_code=getattr(b_prod, 'hsn_sac_code', None) or '',
                         sort_order=len(raw_items) + j,
+                        skip_stock_deduction=bool(is_post_delivery_invoicing or has_linked_challans),
                     )
                     if is_post_delivery_invoicing or has_linked_challans:
                         bonus_line._skip_stock_deduction = True
@@ -395,12 +398,9 @@ def convert_order_to_invoice(request, pk):
 
             invoice.refresh_from_db()
 
-            from billing.sync_service import DocumentSyncService
-            _, _, _, charges_gross = DocumentSyncService.process_additional_charges(invoice.additional_charges)
-            total_items_amount += charges_gross
-
             from billing.round_off import compute_round_off
             from billing.sync_service import DocumentSyncService
+            _, _, _, charges_gross = DocumentSyncService.process_additional_charges(invoice.additional_charges)
             unrounded_total = sum(
                 (
                     DocumentSyncService.calculate_line_gross(
@@ -410,7 +410,7 @@ def convert_order_to_invoice(request, pk):
                     if getattr(item, 'row_type', 'item') != 'note'
                 ),
                 Decimal('0.00'),
-            )
+            ) + charges_gross
             order_had_unrounded_total = (
                 Decimal(str(order.round_off or 0)) == 0
                 and Decimal(str(order.total_amount or 0)) % Decimal('1') != 0
@@ -459,7 +459,10 @@ def convert_order_to_invoice(request, pk):
             full_prefix = get_tenant_full_prefix(tenant, document_type='sales_invoice')
             sync_sequence_after_creation(tenant, 'sales_invoice', full_prefix, invoice.invoice_number)
 
-            order.stage = 'completed'
+            all_order_items = list(SalesOrderItem.objects.filter(order=order))
+            all_fulfilled = len(all_order_items) > 0 and all(item.is_fulfilled for item in all_order_items)
+            any_dispatched = any((item.dispatched_quantity or 0) > 0 for item in all_order_items)
+            order.stage = 'completed' if all_fulfilled else ('shipped' if any_dispatched else 'new')
             order.save(update_fields=['stage'])
 
         return Response({
@@ -1004,6 +1007,7 @@ def convert_challan_to_invoice(request, pk):
                 additional_charges=challan.additional_charges or [],
                 total_amount=Decimal('0.00'),  # Set to 0.00 initially so item signals add up cleanly
                 status='final',
+                is_challan_converted=True,
                 created_by=tenant,
             )
             # CRUCIAL: Set flag so signal does NOT deduct stock a second time!
@@ -1052,6 +1056,7 @@ def convert_challan_to_invoice(request, pk):
                     description=getattr(c_item, 'description', '') or '',
                     source_item_id=str(c_item.id),
                     sort_order=idx,
+                    skip_stock_deduction=True,
                 )
                 inv_item._skip_stock_deduction = True
                 inv_item.save()
@@ -1204,6 +1209,7 @@ def bulk_convert_challans_to_invoice(request):
                 round_off=combined_round_off.quantize(Decimal('0.01')),
                 total_amount=Decimal('0.00'),
                 status='final',
+                is_challan_converted=True,
                 created_by=tenant,
             )
             invoice._skip_stock_deduction = True
@@ -1256,6 +1262,7 @@ def bulk_convert_challans_to_invoice(request):
                         description=getattr(c_item, 'description', '') or '',
                         source_item_id=str(c_item.id),
                         sort_order=line_idx,
+                        skip_stock_deduction=True,
                     )
                     inv_item._skip_stock_deduction = True
                     inv_item.save()

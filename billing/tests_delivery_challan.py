@@ -830,4 +830,286 @@ class DeliveryChallanFlowTests(TestCase):
         )
         self.assertEqual(post_res.status_code, status.HTTP_404_NOT_FOUND)
 
+    def test_converted_invoice_extra_qty_deducts_difference_and_delete_reverts_cleanly(self):
+        """
+        Editing a challan-converted invoice to MORE qty than the challan deducts only the
+        difference from stock without changing the challan. Deleting the invoice reverts the
+        challan to open and restores only the extra stock deducted by the invoice.
+        """
+        initial_stock = self.product.stock  # 100
+        dc_res = self.client.post("/api/billing/delivery-challans/", {
+            "date": str(date.today()),
+            "customer": str(self.customer.id),
+            "warehouse": str(self.warehouse.id),
+            "items": [{
+                "product": str(self.product.id),
+                "quantity": 10,
+                "price": 400.00,
+                "tax": 18.00,
+                "unit": "bag",
+            }],
+        }, format="json")
+        self.assertEqual(dc_res.status_code, status.HTTP_201_CREATED)
+        challan = DeliveryChallan.objects.get(id=dc_res.data["id"])
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, initial_stock - 10)  # 90
+
+        conv_res = self.client.post(f"/api/billing/delivery-challans/{challan.id}/convert_to_invoice/")
+        self.assertEqual(conv_res.status_code, status.HTTP_200_OK)
+        invoice = SalesInvoice.objects.get(id=conv_res.data["invoice_id"])
+        inv_item = invoice.items.first()
+
+        # Increase invoice qty from 10 to 13 -> deducts 3 more (stock = 87)
+        edit_res = self.client.patch(f"/api/billing/sales-invoices/{invoice.id}/edit/", {
+            "items": [{
+                "id": str(inv_item.id),
+                "source_item_id": str(inv_item.source_item_id),
+                "product": str(self.product.id),
+                "quantity": 13,
+                "price": "450.00",
+                "tax": "18.00",
+                "unit": "bag",
+                "hsn_sac_code": "2523",
+            }]
+        }, format="json")
+        self.assertEqual(edit_res.status_code, status.HTTP_200_OK, edit_res.data)
+
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, initial_stock - 13)  # 87
+
+        # Challan content must be untouched
+        challan.refresh_from_db()
+        dc_item = challan.items.first()
+        self.assertEqual(dc_item.quantity, 10)
+        self.assertEqual(dc_item.price, Decimal("400.00"))
+        self.assertEqual(challan.total_amount, Decimal("4720.00"))
+
+        # Delete invoice -> challan reverts to open, stock returns to 90 (challan's 10)
+        del_res = self.client.delete(f"/api/billing/sales-invoices/{invoice.id}/edit/")
+        self.assertEqual(del_res.status_code, status.HTTP_204_NO_CONTENT)
+
+        challan.refresh_from_db()
+        self.assertFalse(challan.is_billed)
+        self.assertEqual(challan.status, "open")
+        self.assertIsNone(challan.converted_invoice)
+        self.assertEqual(challan.items.first().quantity, 10)
+
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, initial_stock - 10)  # 90!
+
+    def test_converted_invoice_less_qty_warns_first_then_applies_difference_on_confirm(self):
+        """
+        Editing a challan-converted invoice to LESS qty than the challan must warn first
+        without changing stock; once confirmed, restores only the difference to stock,
+        keeps challan unchanged, and deleting the invoice returns stock to challan level.
+        """
+        initial_stock = self.product.stock  # 100
+        dc_res = self.client.post("/api/billing/delivery-challans/", {
+            "date": str(date.today()),
+            "customer": str(self.customer.id),
+            "warehouse": str(self.warehouse.id),
+            "items": [{
+                "product": str(self.product.id),
+                "quantity": 10,
+                "price": 400.00,
+                "tax": 18.00,
+                "unit": "bag",
+            }],
+        }, format="json")
+        self.assertEqual(dc_res.status_code, status.HTTP_201_CREATED)
+        challan = DeliveryChallan.objects.get(id=dc_res.data["id"])
+
+        conv_res = self.client.post(f"/api/billing/delivery-challans/{challan.id}/convert_to_invoice/")
+        invoice = SalesInvoice.objects.get(id=conv_res.data["invoice_id"])
+        inv_item = invoice.items.first()
+
+        # 1. Attempt reduce qty 10 -> 7 without confirm -> 409 warning, stock stays 90
+        warn_res = self.client.patch(f"/api/billing/sales-invoices/{invoice.id}/edit/", {
+            "items": [{
+                "id": str(inv_item.id),
+                "product": str(self.product.id),
+                "quantity": 7,
+                "price": "400.00",
+                "tax": "18.00",
+                "unit": "bag",
+                "hsn_sac_code": "2523",
+            }]
+        }, format="json")
+        self.assertEqual(warn_res.status_code, status.HTTP_409_CONFLICT, warn_res.data)
+        self.assertTrue(warn_res.data.get("requires_stock_confirmation"))
+        self.assertEqual(len(warn_res.data.get("stock_warnings", [])), 1)
+        self.assertEqual(warn_res.data["stock_warnings"][0]["difference"], 3.0)
+
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, initial_stock - 10)  # 90 unchanged
+        inv_item.refresh_from_db()
+        self.assertEqual(inv_item.quantity, 10)
+
+        # 2. Confirm reduction -> stock becomes 93 (+3 restored), challan stays 10
+        confirm_res = self.client.patch(f"/api/billing/sales-invoices/{invoice.id}/edit/", {
+            "confirm_challan_stock_adjustment": True,
+            "items": [{
+                "id": str(inv_item.id),
+                "product": str(self.product.id),
+                "quantity": 7,
+                "price": "400.00",
+                "tax": "18.00",
+                "unit": "bag",
+                "hsn_sac_code": "2523",
+            }]
+        }, format="json")
+        self.assertEqual(confirm_res.status_code, status.HTTP_200_OK, confirm_res.data)
+
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, initial_stock - 7)  # 93
+
+        challan.refresh_from_db()
+        self.assertEqual(challan.items.first().quantity, 10)
+
+        # 3. Delete invoice -> stock reverts to 90 (matching reverted open challan of 10)
+        del_res = self.client.delete(f"/api/billing/sales-invoices/{invoice.id}/edit/")
+        self.assertEqual(del_res.status_code, status.HTTP_204_NO_CONTENT)
+
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, initial_stock - 10)  # 90
+        challan.refresh_from_db()
+        self.assertFalse(challan.is_billed)
+        self.assertEqual(challan.status, "open")
+
+    def test_multi_challan_line_aggregation_matches_total_qty_without_warning_or_stock_change(self):
+        """
+        Consolidating duplicate lines from multiple challans into one invoice line with
+        matching total quantity (3 + 4 -> 7) must NOT trigger a stock warning or stock change,
+        and must NOT alter either challan.
+        """
+        initial_stock = self.product.stock  # 100
+        r1 = self.client.post("/api/billing/delivery-challans/", {
+            "date": str(date.today()),
+            "customer": str(self.customer.id),
+            "warehouse": str(self.warehouse.id),
+            "items": [{"product": str(self.product.id), "quantity": 3, "price": 400.00, "tax": 18.00, "unit": "bag"}],
+        }, format="json")
+        r2 = self.client.post("/api/billing/delivery-challans/", {
+            "date": str(date.today()),
+            "customer": str(self.customer.id),
+            "warehouse": str(self.warehouse.id),
+            "items": [{"product": str(self.product.id), "quantity": 4, "price": 400.00, "tax": 18.00, "unit": "bag"}],
+        }, format="json")
+        dc1 = DeliveryChallan.objects.get(id=r1.data["id"])
+        dc2 = DeliveryChallan.objects.get(id=r2.data["id"])
+
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, initial_stock - 7)  # 93
+
+        conv = self.client.post("/api/billing/delivery-challans/bulk-convert-to-invoice/", {
+            "challan_ids": [str(dc1.id), str(dc2.id)]
+        }, format="json")
+        self.assertEqual(conv.status_code, status.HTTP_200_OK, conv.data)
+        invoice = SalesInvoice.objects.get(id=conv.data["invoice_id"])
+        first_item = invoice.items.first()
+
+        # Delete second line and aggregate qty=7 onto first line
+        edit_res = self.client.patch(f"/api/billing/sales-invoices/{invoice.id}/edit/", {
+            "items": [{
+                "id": str(first_item.id),
+                "product": str(self.product.id),
+                "quantity": 7,
+                "price": "400.00",
+                "tax": "18.00",
+                "unit": "bag",
+                "hsn_sac_code": "2523",
+            }]
+        }, format="json")
+        self.assertEqual(edit_res.status_code, status.HTTP_200_OK, edit_res.data)
+
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, initial_stock - 7)  # Still 93!
+        dc1.refresh_from_db()
+        dc2.refresh_from_db()
+        self.assertEqual(dc1.items.first().quantity, 3)
+        self.assertEqual(dc2.items.first().quantity, 4)
+
+    def test_direct_sales_order_invoice_deletion_reverts_order_stage(self):
+        """Deleting an invoice converted directly from SalesOrder reverts SO stage and dispatched_quantity."""
+        order = SalesOrder.objects.create(
+            order_number="SO-DIR-REV-01",
+            date=date.today(),
+            customer=self.customer,
+            total_amount=Decimal("2000.00"),
+            stage="new",
+            created_by=self.tenant,
+        )
+        so_item = SalesOrderItem.objects.create(
+            order=order,
+            product=self.product,
+            quantity=5,
+            price=Decimal("400.00"),
+            amount=Decimal("2000.00"),
+            unit="bag",
+        )
+        conv = self.client.post(f"/api/billing/sales-orders/{order.id}/convert_to_invoice/")
+        self.assertEqual(conv.status_code, status.HTTP_200_OK, conv.data)
+        inv = SalesInvoice.objects.get(id=conv.data["invoice_id"])
+
+        order.refresh_from_db()
+        self.assertEqual(order.stage, "completed")
+
+        # Edit invoice qty to 2 -> SalesOrder content untouched
+        inv_item = inv.items.first()
+        edit_res = self.client.patch(f"/api/billing/sales-invoices/{inv.id}/edit/", {
+            "items": [{
+                "id": str(inv_item.id),
+                "product": str(self.product.id),
+                "quantity": 2,
+                "price": "400.00",
+                "unit": "bag",
+                "hsn_sac_code": "2523",
+            }]
+        }, format="json")
+        self.assertEqual(edit_res.status_code, status.HTTP_200_OK, edit_res.data)
+        so_item.refresh_from_db()
+        self.assertEqual(so_item.quantity, 5)
+
+        # Delete invoice -> SalesOrder reverts to new and dispatched_quantity=0
+        del_res = self.client.delete(f"/api/billing/sales-invoices/{inv.id}/edit/")
+        self.assertEqual(del_res.status_code, status.HTTP_204_NO_CONTENT)
+        order.refresh_from_db()
+        so_item.refresh_from_db()
+        self.assertEqual(order.stage, "new")
+        self.assertEqual(so_item.dispatched_quantity, 0)
+
+    def test_purchase_order_convert_to_bill_and_delete_reverts_po_status(self):
+        """Converting PurchaseOrder -> PurchaseBill and deleting the bill reverts PO status back to sent."""
+        from billing.models import Vendor, PurchaseOrder, PurchaseOrderItem, PurchaseBill
+
+        vendor = Vendor.objects.create(name="Supplier One", created_by=self.tenant)
+        po = PurchaseOrder.objects.create(
+            po_number="PO-REV-001",
+            vendor=vendor,
+            status="sent",
+            total_amount=Decimal("800.00"),
+            created_by=self.tenant,
+        )
+        PurchaseOrderItem.objects.create(
+            purchase_order=po,
+            product=self.product,
+            quantity=2,
+            price=Decimal("400.00"),
+            amount=Decimal("800.00"),
+            unit="bag",
+        )
+
+        conv = self.client.post(f"/api/billing/purchase-orders/{po.id}/convert/")
+        self.assertEqual(conv.status_code, status.HTTP_200_OK, conv.data)
+        po.refresh_from_db()
+        self.assertEqual(po.status, "received")
+
+        bill = PurchaseBill.objects.get(source_purchase_order=po)
+        del_res = self.client.delete(f"/api/billing/purchase-bills/{bill.id}/edit/")
+        self.assertEqual(del_res.status_code, status.HTTP_204_NO_CONTENT)
+
+        po.refresh_from_db()
+        self.assertEqual(po.status, "sent")
+
+
 

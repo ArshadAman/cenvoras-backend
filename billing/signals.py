@@ -1,4 +1,4 @@
-from django.db.models.signals import pre_save, post_save, post_delete
+from django.db.models.signals import pre_save, post_save, pre_delete, post_delete
 from django.dispatch import receiver
 from billing.models import PurchaseBillItem, SalesInvoiceItem, SalesInvoice, PurchaseBill, PurchaseOrder, Payment, Customer
 from billing.models_sidecar import Quotation, SalesOrder, DeliveryChallan
@@ -9,8 +9,36 @@ from django.db.models import F
 from django.db.models.functions import Greatest
 from decimal import Decimal
 import logging
+import threading
 
 logger = logging.getLogger(__name__)
+_delete_state = threading.local()
+
+
+def _get_deleting_challan_invoices():
+    if not hasattr(_delete_state, 'challan_invoice_ids'):
+        _delete_state.challan_invoice_ids = set()
+    return _delete_state.challan_invoice_ids
+
+
+def _get_pending_revert_so_map():
+    if not hasattr(_delete_state, 'pending_so_ids'):
+        _delete_state.pending_so_ids = {}
+    return _delete_state.pending_so_ids
+
+
+def _is_challan_controlled_item(instance):
+    if getattr(instance, '_skip_stock_deduction', False) or getattr(instance, 'skip_stock_deduction', False):
+        return True
+    invoice = getattr(instance, 'sales_invoice', None)
+    if invoice is not None:
+        if getattr(invoice, '_skip_stock_deduction', False) or getattr(invoice, 'is_challan_converted', False):
+            return True
+        if getattr(invoice, 'pk', None) in _get_deleting_challan_invoices():
+            return True
+    elif getattr(instance, 'sales_invoice_id', None) in _get_deleting_challan_invoices():
+        return True
+    return False
 
 # ---------------------------------------------------------
 # INVENTORY SIGNALS (Atomic & Delta-Aware)
@@ -204,11 +232,13 @@ def apply_sale_stock_for_invoice(invoice):
     """
     if not invoice or getattr(invoice, 'status', None) == 'draft':
         return
+    if getattr(invoice, 'is_challan_converted', False):
+        return
     items = SalesInvoiceItem.objects.filter(sales_invoice=invoice).select_related('product', 'batch', 'sales_invoice')
     for item in items:
         if not item.product_id:
             continue
-        if getattr(item, '_skip_stock_deduction', False):
+        if _is_challan_controlled_item(item):
             continue
         if getattr(getattr(item, 'product', None), '_created_from_invoice', False):
             _consume_skip_initial_sale_stock(item.product_id)
@@ -220,7 +250,7 @@ def apply_sale_stock_for_invoice(invoice):
 
 @receiver(post_save, sender=SalesInvoiceItem)
 def decrease_stock_on_sale(sender, instance, created, **kwargs):
-    if getattr(instance, '_skip_stock_deduction', False) or getattr(getattr(instance, 'sales_invoice', None), '_skip_stock_deduction', False):
+    if _is_challan_controlled_item(instance):
         return
 
     invoice = getattr(instance, 'sales_invoice', None)
@@ -342,7 +372,7 @@ def decrease_stock_on_purchase_delete(sender, instance, **kwargs):
 
 @receiver(post_delete, sender=SalesInvoiceItem)
 def increase_stock_on_sale_delete(sender, instance, **kwargs):
-    if getattr(instance, '_skip_stock_deduction', False) or getattr(getattr(instance, 'sales_invoice', None), '_skip_stock_deduction', False):
+    if _is_challan_controlled_item(instance):
         return
     # Draft lines never deducted stock, so do not restore
     if getattr(getattr(instance, 'sales_invoice', None), 'status', None) == 'draft':
@@ -382,10 +412,10 @@ def _recompute_customer_after_commit(customer_id):
 def update_balance_on_sale(sender, instance, created, **kwargs):
     _recompute_customer_after_commit(instance.customer_id)
 
-@receiver(post_delete, sender=SalesInvoice)
-def revert_balance_and_challans_on_sale_delete(sender, instance, **kwargs):
+@receiver(pre_delete, sender=SalesInvoice)
+def prepare_challan_and_stock_on_sale_delete(sender, instance, **kwargs):
     from billing.models_sidecar import DeliveryChallan, SalesOrder
-    from billing.sequence_service import reconcile_sequence_from_db
+    from billing.sync_service import DocumentSyncService
     from django.db.models import Q
 
     raw_challan_numbers = [c.strip() for c in (instance.challan_number or '').split(',') if c.strip()]
@@ -396,26 +426,82 @@ def revert_balance_and_challans_on_sale_delete(sender, instance, **kwargs):
         challan_numbers.add(clean)
         challan_numbers.add(f"#{clean}")
 
-    challans_to_revert = list(DeliveryChallan.objects.filter(
-        Q(converted_invoice=instance) |
-        (Q(challan_number__in=list(challan_numbers)) & Q(created_by=instance.created_by))
-    ).distinct())
+    challan_q = Q(converted_invoice=instance)
+    if challan_numbers:
+        challan_q |= (
+            Q(converted_invoice__isnull=True)
+            & Q(challan_number__in=list(challan_numbers))
+            & Q(created_by=instance.created_by)
+        )
+
+    challans_to_revert = list(DeliveryChallan.objects.filter(challan_q).distinct())
+    is_challan_inv = bool(getattr(instance, 'is_challan_converted', False) or challans_to_revert)
+    if is_challan_inv:
+        _get_deleting_challan_invoices().add(instance.pk)
+        DocumentSyncService.revert_challan_invoice_stock(instance)
+
+    so_ids = {c.sales_order_id for c in challans_to_revert if c.sales_order_id}
+    if getattr(instance, 'source_sales_order_id', None):
+        so_ids.add(instance.source_sales_order_id)
+    if instance.po_number:
+        so_by_po = SalesOrder.objects.filter(
+            order_number=instance.po_number,
+            created_by=instance.created_by,
+        ).values_list('id', flat=True)
+        so_ids.update(so_by_po)
+
+    if so_ids:
+        _get_pending_revert_so_map()[instance.pk] = so_ids
 
     if challans_to_revert:
         DeliveryChallan.objects.filter(id__in=[c.id for c in challans_to_revert]).update(
             is_billed=False,
             status='open',
-            converted_invoice=None
+            converted_invoice=None,
         )
-        so_ids = {c.sales_order_id for c in challans_to_revert if c.sales_order_id}
-        if so_ids:
-            from billing.sync_service import DocumentSyncService
-            sos = list(SalesOrder.objects.filter(id__in=so_ids, created_by=instance.created_by))
-            if sos:
-                DocumentSyncService.reconcile_sales_order_dispatched_state(sos, instance.created_by)
+
+
+@receiver(post_delete, sender=SalesInvoice)
+def revert_balance_and_challans_on_sale_delete(sender, instance, **kwargs):
+    from billing.models_sidecar import SalesOrder
+    from billing.sequence_service import reconcile_sequence_from_db
+    from billing.sync_service import DocumentSyncService
+
+    _get_deleting_challan_invoices().discard(instance.pk)
+    so_ids = set(_get_pending_revert_so_map().pop(instance.pk, set()))
+    if getattr(instance, 'source_sales_order_id', None):
+        so_ids.add(instance.source_sales_order_id)
+    if instance.po_number:
+        so_by_po = SalesOrder.objects.filter(
+            order_number=instance.po_number,
+            created_by=instance.created_by,
+        ).values_list('id', flat=True)
+        so_ids.update(so_by_po)
+
+    if so_ids:
+        sos = list(SalesOrder.objects.filter(id__in=so_ids, created_by=instance.created_by))
+        if sos:
+            DocumentSyncService.reconcile_sales_order_dispatched_state(sos, instance.created_by)
 
     reconcile_sequence_from_db(instance.created_by, 'sales_invoice')
     _recompute_customer_after_commit(instance.customer_id)
+
+
+@receiver(post_delete, sender=PurchaseBill)
+def revert_purchase_order_on_bill_delete(sender, instance, **kwargs):
+    po_id = getattr(instance, 'source_purchase_order_id', None)
+    if po_id:
+        if not PurchaseBill.objects.filter(source_purchase_order_id=po_id).exists():
+            PurchaseOrder.objects.filter(pk=po_id, status='received').update(status='sent')
+        return
+
+    bill_num = getattr(instance, 'bill_number', None) or ''
+    if bill_num.startswith('PB-') and getattr(instance, 'created_by_id', None):
+        for po in PurchaseOrder.objects.filter(created_by_id=instance.created_by_id, status='received'):
+            if f"PB-{str(po.id)[:8]}" == bill_num:
+                if not PurchaseBill.objects.filter(source_purchase_order_id=po.id).exists():
+                    PurchaseOrder.objects.filter(pk=po.id, status='received').update(status='sent')
+                break
 
 @receiver(pre_save, sender=Payment)
 def track_payment_pre_save(sender, instance, **kwargs):

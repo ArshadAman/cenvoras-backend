@@ -263,6 +263,7 @@ def purchase_order_convert_to_bill(request, pk):
         vendor = po.vendor,
         vendor_name = po.vendor.name if po.vendor else '',
         total_amount = po.total_amount or 0,
+        source_purchase_order = po,
         created_by = tenant,
     )
 
@@ -302,7 +303,7 @@ def sales_invoice_list_create(request):
                     Q(created_by=tenant) | Q(created_by__parent=tenant)
                 )
                 .select_related('customer', 'warehouse', 'created_by', 'meta')
-                .prefetch_related('items__product', 'items__product__meta', 'items__batch')
+                .prefetch_related('items__product', 'items__product__meta', 'items__batch', 'source_delivery_challans__items__product')
                 .order_by('-invoice_number', '-created_at')
             )
             customer_id = request.GET.get('customer')
@@ -394,7 +395,7 @@ def sales_invoice_list_create(request):
 def sales_invoice_detail(request, pk):
     tenant = request.user.active_tenant
     try:
-        invoice = SalesInvoice.objects.select_related('customer', 'warehouse', 'created_by', 'meta').prefetch_related('items__product', 'items__product__meta', 'items__batch').get(pk=pk, created_by=tenant)
+        invoice = SalesInvoice.objects.select_related('customer', 'warehouse', 'created_by', 'meta').prefetch_related('items__product', 'items__product__meta', 'items__batch', 'source_delivery_challans__items__product').get(pk=pk, created_by=tenant)
     except SalesInvoice.DoesNotExist:
         return Response({'error': 'Not found.'}, status=status.HTTP_404_NOT_FOUND)
 
@@ -478,6 +479,7 @@ def sales_invoice_update_delete(request, pk):
         if invoice.payment_status == 'paid':
             return Response({'error': 'Paid sales invoices cannot be edited.'}, status=status.HTTP_400_BAD_REQUEST)
 
+        from billing.sync_service import ChallanStockConfirmationRequired
         with transaction.atomic():
             serializer = SalesInvoiceSerializer(
                 invoice,
@@ -486,8 +488,20 @@ def sales_invoice_update_delete(request, pk):
                 context={'request': request},
             )
             if serializer.is_valid():
-                serializer.save()
-                return Response(serializer.data)
+                try:
+                    serializer.save()
+                    return Response(serializer.data)
+                except ChallanStockConfirmationRequired as exc:
+                    transaction.set_rollback(True)
+                    return Response(
+                        {
+                            'requires_stock_confirmation': True,
+                            'code': 'CHALLAN_STOCK_REDUCTION_CONFIRM',
+                            'message': exc.message,
+                            'stock_warnings': exc.warnings,
+                        },
+                        status=status.HTTP_409_CONFLICT,
+                    )
             transaction.set_rollback(True)
             return Response(
                 {'error': 'Validation failed', 'details': serializer.errors},

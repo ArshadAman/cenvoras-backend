@@ -252,6 +252,14 @@ class PurchaseBill(models.Model):
     # Drives the Rule 47A self-invoice window and the RCM time of supply (s.12(3)/s.13(3)).
     rcm_receipt_date = models.DateField(null=True, blank=True,
                                         help_text='Date of receipt of goods/services (RCM). Blank = bill date.')
+    source_purchase_order = models.ForeignKey(
+        'billing.PurchaseOrder',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='purchase_bills',
+        help_text="Original purchase order this bill was converted from",
+    )
 
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -409,6 +417,15 @@ class SalesInvoice(models.Model):
         related_name='sales_invoices',
         help_text="Original sales order this invoice was converted from"
     )
+    is_challan_converted = models.BooleanField(
+        default=False,
+        help_text="True when this invoice was converted from one or more Delivery Challans",
+    )
+    challan_stock_applied = models.JSONField(
+        default=dict,
+        blank=True,
+        help_text="Net per-product stock deducted (+) or restored (-) by this invoice relative to its linked challans",
+    )
     total_amount = models.DecimalField(max_digits=12, decimal_places=2)
     additional_charges = models.JSONField(default=list, blank=True, help_text="Miscellaneous expenses such as freight, packing, forwarding, loading, etc.")
     amount_paid = models.DecimalField(max_digits=12, decimal_places=2, default=0)
@@ -435,43 +452,6 @@ class SalesInvoice(models.Model):
                   f"{old_status} → {status_value}", file=sys.stderr)
 
     def delete(self, *args, **kwargs):
-        from billing.models_sidecar import DeliveryChallan, SalesOrder
-        from django.db.models import Q
-
-        raw_challan_numbers = [c.strip() for c in (self.challan_number or '').split(',') if c.strip()]
-        challan_numbers = set()
-        for num in raw_challan_numbers:
-            challan_numbers.add(num)
-            clean = num.lstrip('#').strip()
-            challan_numbers.add(clean)
-            challan_numbers.add(f"#{clean}")
-
-        challans_to_revert = list(DeliveryChallan.objects.filter(
-            Q(converted_invoice=self) |
-            (Q(challan_number__in=list(challan_numbers)) & Q(created_by=self.created_by))
-        ).distinct())
-        reverted_challans = challans_to_revert
-        if reverted_challans:
-            DeliveryChallan.objects.filter(id__in=[c.id for c in reverted_challans]).update(
-                is_billed=False,
-                status='open',
-                converted_invoice=None
-            )
-
-        # If any reverted challan or invoice was linked to a sales order, reconcile order stage & quantities
-        so_ids = {c.sales_order_id for c in reverted_challans if c.sales_order_id}
-        if getattr(self, 'sales_order_id', None):
-            so_ids.add(self.sales_order_id)
-        if self.po_number:
-            so_by_po = SalesOrder.objects.filter(order_number=self.po_number, created_by=self.created_by).values_list('id', flat=True)
-            so_ids.update(so_by_po)
-
-        if so_ids:
-            from billing.sync_service import DocumentSyncService
-            sos = list(SalesOrder.objects.filter(id__in=so_ids, created_by=self.created_by))
-            if sos:
-                DocumentSyncService.reconcile_sales_order_dispatched_state(sos, self.created_by)
-
         return super().delete(*args, **kwargs)
 
     class Meta:
@@ -519,6 +499,7 @@ class SalesInvoiceItem(models.Model):
     amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     description = models.TextField(blank=True, default='', help_text="Custom item description / note")
     source_item_id = models.CharField(max_length=64, null=True, blank=True, help_text="ID of source item in DeliveryChallan or SalesOrder")
+    skip_stock_deduction = models.BooleanField(default=False, help_text="True when stock was already deducted by a source DeliveryChallan")
     
     # Scheme Support (Phase 6)
     free_quantity = models.DecimalField(max_digits=15, decimal_places=3, default=0, help_text="Qty given free under scheme (Buy X Get Y)", validators=[MinValueValidator(0)])

@@ -966,12 +966,15 @@ class SalesInvoiceSerializer(serializers.ModelSerializer):
     bank_account_id = serializers.CharField(required=False, allow_blank=True, allow_null=True)
     template_id = serializers.CharField(required=False, allow_blank=True, allow_null=True)
     delivery_challans = serializers.SerializerMethodField(read_only=True)
+    has_linked_challans = serializers.SerializerMethodField(read_only=True)
+    challan_item_totals = serializers.SerializerMethodField(read_only=True)
+    confirm_challan_stock_adjustment = serializers.BooleanField(required=False, default=False, write_only=True)
 
     class Meta:
         model = SalesInvoice
         # Exclude 'customer' from fields to avoid UUID validation issues
         fields = ['id', 'customer_name', 'customer_details', 'customer_email', 'customer_phone', 'customer_address', 
-                  'invoice_number', 'invoice_date', 'due_date', 'po_number', 'po_date', 'challan_number', 'challan_date', 'delivery_challans', 'delivery_address', 'place_of_supply', 'gst_treatment',
+                  'invoice_number', 'invoice_date', 'due_date', 'po_number', 'po_date', 'challan_number', 'challan_date', 'delivery_challans', 'has_linked_challans', 'challan_item_totals', 'confirm_challan_stock_adjustment', 'delivery_address', 'place_of_supply', 'gst_treatment',
                   'journal', 'warehouse', 'status', 'total_amount', 'amount_paid', 'payment_status', 'round_off', 'apply_round_off', 'additional_charges', 'is_reverse_charge', 'created_by', 'created_at', 'items', 'meta', 'tax_type', 'bank_account_id', 'template_id']
 
     def get_customer_details(self, instance):
@@ -1024,6 +1027,26 @@ class SalesInvoiceSerializer(serializers.ModelSerializer):
             return []
         single_date = instance.challan_date.isoformat() if getattr(instance, 'challan_date', None) else None
         return [{'challan_number': n, 'challan_date': single_date} for n in numbers]
+
+    def get_has_linked_challans(self, instance):
+        if getattr(instance, 'is_challan_converted', False):
+            return True
+        related_manager = getattr(instance, 'source_delivery_challans', None)
+        return bool(related_manager is not None and related_manager.exists())
+
+    def get_challan_item_totals(self, instance):
+        if not self.get_has_linked_challans(instance):
+            return {}
+        from billing.sync_service import DocumentSyncService
+        raw = DocumentSyncService.get_challan_item_totals(instance)
+        return {
+            pid: {
+                'product_id': info['product_id'],
+                'product_name': info['product_name'],
+                'quantity': float(info['quantity']),
+            }
+            for pid, info in raw.items()
+        }
 
     def to_representation(self, instance):
         data = super().to_representation(instance)
@@ -1352,6 +1375,7 @@ class SalesInvoiceSerializer(serializers.ModelSerializer):
         provided_total_amount = validated_data.pop('total_amount', None)
         _apply_round_off = validated_data.pop('apply_round_off', None)
         _client_round_off = validated_data.pop('round_off', None)
+        validated_data.pop('confirm_challan_stock_adjustment', None)
         print("DEBUG SalesInvoiceSerializer: Items data:", items_data)
 
         recalculated_total = sum(
@@ -1493,6 +1517,7 @@ class SalesInvoiceSerializer(serializers.ModelSerializer):
         template_id = validated_data.pop('template_id', None)
         _apply_round_off = validated_data.pop('apply_round_off', None)
         _client_round_off = validated_data.pop('round_off', None)
+        _confirm_challan_stock = bool(validated_data.pop('confirm_challan_stock_adjustment', False))
         _previous_round_off = instance.round_off
         old_customer_id = instance.customer_id
         old_status = instance.status
@@ -1591,7 +1616,20 @@ class SalesInvoiceSerializer(serializers.ModelSerializer):
                     })
 
             from billing.sync_service import DocumentSyncService
+            if getattr(instance, 'is_challan_converted', False) or instance.source_delivery_challans.exists():
+                DocumentSyncService.reconcile_challan_invoice_stock(
+                    instance,
+                    incoming_items=all_items_to_sync,
+                    confirm_stock_reduction=_confirm_challan_stock,
+                    dry_run=True,
+                )
             DocumentSyncService.sync_document_items(instance, all_items_to_sync, user=instance.created_by)
+            if getattr(instance, 'is_challan_converted', False) or instance.source_delivery_challans.exists():
+                DocumentSyncService.reconcile_challan_invoice_stock(
+                    instance,
+                    confirm_stock_reduction=_confirm_challan_stock,
+                    dry_run=False,
+                )
 
             from billing.round_off import compute_round_off, resolve_apply_round_off
             instance.round_off = Decimal('0.00')

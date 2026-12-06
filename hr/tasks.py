@@ -308,7 +308,7 @@ def send_task_assignment_email(employee_email, name, task_title):
         name=name,
         header_title="New Task Assignment",
         body_text=body_text,
-        cta_url="https://cenvora.app/login",
+        cta_url="https://cenvora.co.in/login",
         cta_label="Access Employee Portal",
         footer_text="Sent securely on behalf of the HR Team."
     )
@@ -323,7 +323,7 @@ def send_query_resolution_email(employee_email, name, subject, status):
         name=name,
         header_title="Query Status Update",
         body_text=body_text,
-        cta_url="https://cenvora.app/login",
+        cta_url="https://cenvora.co.in/login",
         cta_label="View Employee Portal",
         footer_text="Sent securely on behalf of the HR Team."
     )
@@ -338,7 +338,7 @@ def send_salary_increment_email(employee_email, name, new_ctc):
         name=name,
         header_title="Salary Revision",
         body_text=body_text,
-        cta_url="https://cenvora.app/login",
+        cta_url="https://cenvora.co.in/login",
         cta_label="View Payslips & Portal",
         footer_text="Sent securely on behalf of the HR Team."
     )
@@ -354,7 +354,7 @@ def send_leave_status_email(employee_email, name, leave_type, start_date, end_da
         name=name,
         header_title=f"Leave Application {status.capitalize()}",
         body_text=body_text,
-        cta_url="https://cenvora.app/login",
+        cta_url="https://cenvora.co.in/login",
         cta_label="Access Portal",
         footer_text="Sent securely on behalf of the HR Team."
     )

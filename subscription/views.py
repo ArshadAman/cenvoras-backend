@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import uuid
 from datetime import datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
@@ -780,19 +781,39 @@ def create_plan_payment_order(request):
 	request_id = str(uuid.uuid4())
 	idempotency_key = str(uuid.uuid4())
 
+	raw_digits = re.sub(r'\D', '', str(getattr(tenant, 'phone', '') or ''))
+	if len(raw_digits) == 12 and raw_digits.startswith('91'):
+		raw_digits = raw_digits[2:]
+	elif len(raw_digits) == 11 and raw_digits.startswith('0'):
+		raw_digits = raw_digits[1:]
+	customer_phone = raw_digits if len(raw_digits) == 10 else '9999999999'
+
+	raw_email = str(getattr(tenant, 'email', '') or '').strip()
+	customer_email = raw_email if ('@' in raw_email and '.' in raw_email.split('@')[-1]) else 'support@cenvora.app'
+
+	raw_name = str(getattr(tenant, 'business_name', '') or tenant.get_full_name() or 'Cenvora Customer').strip()
+	customer_name = re.sub(r'[^A-Za-z0-9 ._-]', '', raw_name)[:80].strip() or 'Cenvora Customer'
+
+	return_base = str(getattr(settings, 'CASHFREE_RETURN_URL', 'https://cenvora.co.in/profile') or 'https://cenvora.co.in/profile').strip()
+	if current_cashfree_env == 'production' and return_base.startswith('http://'):
+		return_base = 'https://' + return_base[len('http://'):]
+	sep = '&' if '?' in return_base else '?'
+
+	order_note = re.sub(r'[^A-Za-z0-9 .,:_-]', ' ', f"Cenvora Subscription - {plan.name} ({quote['billing_cycle']})")[:200].strip()
+
 	body = {
 		'order_id': order_id,
 		'order_currency': 'INR',
 		'order_amount': float(order_amount),
 		'customer_details': {
 			'customer_id': str(tenant.id),
-			'customer_name': 'Cenvora Customer',
-			'customer_email': tenant.email or 'support@cenvora.app',
-			'customer_phone': tenant.phone or '9999999999',
+			'customer_name': customer_name,
+			'customer_email': customer_email,
+			'customer_phone': customer_phone,
 		},
-		'order_note': f"Cenvora Subscription - {quote.get('summary') or f'Plan payment for {plan.name}'}",
+		'order_note': order_note,
 		'order_meta': {
-			'return_url': f"{getattr(settings, 'CASHFREE_RETURN_URL', 'https://cenvora.app/profile')}?order_id={order_id}",
+			'return_url': f"{return_base}{sep}order_id={order_id}",
 		},
 	}
 
@@ -813,9 +834,11 @@ def create_plan_payment_order(request):
 		response_data = {'raw': response.text}
 
 	if response.status_code >= 400:
+		cf_msg = response_data.get('message') if isinstance(response_data, dict) else None
+		logger.warning("Cashfree order creation failed (%s): %s", response.status_code, response_data)
 		return Response({
 			'success': False,
-			'error': 'Failed to create Cashfree order.',
+			'error': f"Failed to create Cashfree order: {cf_msg}" if cf_msg else 'Failed to create Cashfree order.',
 			'details': response_data,
 		}, status=status.HTTP_400_BAD_REQUEST)
 

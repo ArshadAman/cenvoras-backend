@@ -28,7 +28,7 @@ from .models import (
 	SubscriptionPaymentAction,
 	WebhookEvent,
 )
-from .services import get_entitlements, get_tenant
+from .services import days_for_cycle, get_entitlements, get_tenant, invalidate_subscription_cache
 from .tasks import process_cashfree_webhook, verify_cashfree_signature, send_payment_status_email
 
 logger = logging.getLogger(__name__)
@@ -137,19 +137,30 @@ def _ack_ignored(reason: str, event_id: str | None = None, details: str | None =
 
 
 def _normalize_cycle(cycle: str | None) -> str:
-	normalized = str(cycle or BillingCycle.MONTHLY).lower()
-	if normalized in {BillingCycle.MONTHLY, BillingCycle.QUARTERLY, BillingCycle.YEARLY}:
+	normalized = str(cycle or BillingCycle.MONTHLY).strip().lower()
+	if normalized in {
+		BillingCycle.MONTHLY,
+		BillingCycle.QUARTERLY,
+		BillingCycle.HALF_YEARLY,
+		BillingCycle.YEARLY,
+	}:
 		return normalized
 	return BillingCycle.MONTHLY
 
 
 def _days_for_cycle(cycle: str) -> int:
+	return days_for_cycle(_normalize_cycle(cycle))
+
+
+def _cycle_months(cycle: str) -> Decimal:
 	normalized = _normalize_cycle(cycle)
 	if normalized == BillingCycle.YEARLY:
-		return 365
+		return Decimal('12')
+	if normalized == BillingCycle.HALF_YEARLY:
+		return Decimal('6')
 	if normalized == BillingCycle.QUARTERLY:
-		return 90
-	return 30
+		return Decimal('3')
+	return Decimal('1')
 
 
 def _get_plan_change_data(subscription, target_plan, target_cycle):
@@ -354,7 +365,7 @@ def subscription_entitlements(request):
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def plan_catalog(request):
-	cache_key = global_cache_key('subscription', 'plan-catalog')
+	cache_key = global_cache_key('subscription', 'plan-catalog-v2')
 	data = cache_get_or_set(cache_key, CACHE_TTL_LONG, lambda: [
 		{
 			'id': str(plan.id),
@@ -364,6 +375,7 @@ def plan_catalog(request):
 			'monthly_price': str(plan.monthly_price),
 			'original_monthly_price': str(plan.original_monthly_price),
 			'quarterly_price': str(plan.get_price_for_cycle(BillingCycle.QUARTERLY)),
+			'half_yearly_price': str(plan.get_price_for_cycle(BillingCycle.HALF_YEARLY)),
 			'yearly_price': str(plan.get_price_for_cycle(BillingCycle.YEARLY)),
 			'max_managers': plan.max_managers,
 			'max_team_members': getattr(plan, 'max_team_members', plan.max_managers),
@@ -373,6 +385,7 @@ def plan_catalog(request):
 			'cycle_days': {
 				BillingCycle.MONTHLY: _days_for_cycle(BillingCycle.MONTHLY),
 				BillingCycle.QUARTERLY: _days_for_cycle(BillingCycle.QUARTERLY),
+				BillingCycle.HALF_YEARLY: _days_for_cycle(BillingCycle.HALF_YEARLY),
 				BillingCycle.YEARLY: _days_for_cycle(BillingCycle.YEARLY),
 			},
 		}
@@ -435,10 +448,12 @@ def _calculate_plan_change_quote(subscription, target_plan, now, target_cycle=Bi
 	target_rank = _plan_rank(target_code)
 
 	# If it's the same plan and cycle, it's a renewal
-	current_cycle = getattr(subscription, 'billing_cycle', BillingCycle.MONTHLY)
+	current_cycle = _normalize_cycle(getattr(subscription, 'billing_cycle', BillingCycle.MONTHLY))
+	target_cycle = _normalize_cycle(target_cycle)
+	cycle_months = _cycle_months(target_cycle)
 	if target_code == current_code and target_cycle == current_cycle and active_until:
 		target_price_full = target_plan.get_price_for_cycle(target_cycle)
-		base_price_before_discount = Decimal(str(target_plan.original_monthly_price or 0.0)) * (Decimal('3') if target_cycle == BillingCycle.QUARTERLY else (Decimal('12') if target_cycle == BillingCycle.YEARLY else Decimal('1')))
+		base_price_before_discount = Decimal(str(target_plan.original_monthly_price or 0.0)) * cycle_months
 		if base_price_before_discount <= 0:
 			base_price_before_discount = target_price_full
 
@@ -455,7 +470,14 @@ def _calculate_plan_change_quote(subscription, target_plan, now, target_cycle=Bi
 		}
 
 	# Upgrade logic: moving to a higher rank OR moving to a longer commitment on same rank
-	is_upgrade = target_rank > current_rank
+	is_upgrade = (
+		target_rank > current_rank
+		or (
+			target_rank == current_rank
+			and current_rank > 0
+			and _days_for_cycle(target_cycle) > _days_for_cycle(current_cycle)
+		)
+	)
 	
 	if is_upgrade and active_until and current_rank > 0:
 		# Calculate unused value of current subscription
@@ -468,7 +490,7 @@ def _calculate_plan_change_quote(subscription, target_plan, now, target_cycle=Bi
 		unused_value = _quantize_money(current_price * remaining_ratio)
 		
 		target_price_full = target_plan.get_price_for_cycle(target_cycle)
-		base_price_before_discount = Decimal(str(target_plan.original_monthly_price or 0.0)) * (Decimal('3') if target_cycle == BillingCycle.QUARTERLY else (Decimal('12') if target_cycle == BillingCycle.YEARLY else Decimal('1')))
+		base_price_before_discount = Decimal(str(target_plan.original_monthly_price or 0.0)) * cycle_months
 		if base_price_before_discount <= 0:
 			base_price_before_discount = target_price_full
 
@@ -494,7 +516,7 @@ def _calculate_plan_change_quote(subscription, target_plan, now, target_cycle=Bi
 
 	if target_rank >= current_rank:
 		target_price_full = target_plan.get_price_for_cycle(target_cycle)
-		base_price_before_discount = Decimal(str(target_plan.original_monthly_price or 0.0)) * (Decimal('3') if target_cycle == BillingCycle.QUARTERLY else (Decimal('12') if target_cycle == BillingCycle.YEARLY else Decimal('1')))
+		base_price_before_discount = Decimal(str(target_plan.original_monthly_price or 0.0)) * cycle_months
 		if base_price_before_discount <= 0:
 			base_price_before_discount = target_price_full
 
@@ -522,7 +544,7 @@ def _calculate_plan_change_quote(subscription, target_plan, now, target_cycle=Bi
 		}
 
 	target_price_full = target_plan.get_price_for_cycle(target_cycle)
-	base_price_before_discount = Decimal(str(target_plan.original_monthly_price or 0.0)) * (Decimal('3') if target_cycle == BillingCycle.QUARTERLY else (Decimal('12') if target_cycle == BillingCycle.YEARLY else Decimal('1')))
+	base_price_before_discount = Decimal(str(target_plan.original_monthly_price or 0.0)) * cycle_months
 	if base_price_before_discount <= 0:
 		base_price_before_discount = target_price_full
 
@@ -928,13 +950,16 @@ def confirm_plan_payment(request):
 	payment.raw_response = {'attempts': payments_data, 'successful_attempt': success_payment}
 	payment.save(update_fields=['status', 'cf_payment_id', 'paid_at', 'raw_response', 'updated_at'])
 
+	cycle_delta = timedelta(days=_days_for_cycle(payment.billing_cycle))
+
 	subscription, _created = TenantSubscription.objects.get_or_create(
 		tenant=tenant,
 		defaults={
 			'plan': payment.plan,
+			'billing_cycle': _normalize_cycle(payment.billing_cycle),
 			'status': SubscriptionStatus.ACTIVE,
 			'current_period_start': now,
-			'current_period_end': now + timedelta(days=30),
+			'current_period_end': now + cycle_delta,
 			'cancel_at_period_end': False,
 			'pending_plan': None,
 			'pending_plan_starts_at': None,
@@ -947,16 +972,6 @@ def confirm_plan_payment(request):
 	active_until = subscription.current_period_end if subscription.current_period_end and subscription.current_period_end > now else None
 	raw_payment_action = payment.action
 	payment_action = raw_payment_action or SubscriptionPaymentAction.ACTIVATE
-
-	# Helper to get cycle duration
-	def get_cycle_delta(cycle):
-		if cycle == BillingCycle.QUARTERLY:
-			return timedelta(days=90)
-		if cycle == BillingCycle.YEARLY:
-			return timedelta(days=365)
-		return timedelta(days=30)
-
-	cycle_delta = get_cycle_delta(payment.billing_cycle)
 
 	if payment_action == SubscriptionPaymentAction.UPGRADE_NOW and active_until:
 		# Instant upgrade: switch plan now, start new cycle.
@@ -1010,6 +1025,8 @@ def confirm_plan_payment(request):
 			'cancel_at_period_end', 'pending_plan', 'pending_plan_starts_at', 'updated_at'
 		])
 		_sync_legacy_subscription_fields(tenant, payment.plan.code)
+
+	invalidate_subscription_cache(tenant)
 
 	send_payment_status_email.delay(
 		payment_id=payment.id,

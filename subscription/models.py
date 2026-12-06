@@ -26,6 +26,7 @@ class Plan(models.Model):
     monthly_price = models.DecimalField(max_digits=10, decimal_places=2, default=0.00)
     original_monthly_price = models.DecimalField(max_digits=10, decimal_places=2, default=0.00)
     quarterly_price = models.DecimalField(max_digits=10, decimal_places=2, default=0.00)
+    half_yearly_price = models.DecimalField(max_digits=10, decimal_places=2, default=0.00)
     yearly_price = models.DecimalField(max_digits=10, decimal_places=2, default=0.00)
     
     # Hard Limits built-in for fast access
@@ -64,6 +65,11 @@ class Plan(models.Model):
             # Default logic: Rate * 3 - 15%
             amount = self.monthly_price * Decimal('3') * Decimal('0.85')
             return amount.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        elif cycle == BillingCycle.HALF_YEARLY:
+            if self.half_yearly_price > 0:
+                return self.half_yearly_price
+            amount = self.monthly_price * Decimal('6')
+            return amount.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
         elif cycle == BillingCycle.YEARLY:
             if self.yearly_price > 0:
                 return self.yearly_price
@@ -81,6 +87,7 @@ class SubscriptionStatus(models.TextChoices):
 class BillingCycle(models.TextChoices):
     MONTHLY = 'monthly', 'Monthly'
     QUARTERLY = 'quarterly', 'Quarterly'
+    HALF_YEARLY = 'half_yearly', 'Half Yearly'
     YEARLY = 'yearly', 'Yearly'
     PERPETUAL = 'perpetual', 'Perpetual (Lifetime + AMC)'
 

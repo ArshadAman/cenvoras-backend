@@ -46,6 +46,17 @@ MODULE_FEATURES = {
 }
 
 
+def days_for_cycle(cycle: str | None) -> int:
+    normalized = str(cycle or 'monthly').strip().lower()
+    if normalized == 'yearly':
+        return 365
+    if normalized == 'half_yearly':
+        return 180
+    if normalized == 'quarterly':
+        return 90
+    return 30
+
+
 def normalize_plan_code(code: str | None) -> str:
     return PLAN_CODE_ALIASES.get((code or 'free').strip().lower(), 'free')
 
@@ -103,7 +114,7 @@ def get_active_tenant_subscription(user: User):
         subscription.plan = subscription.pending_plan
         subscription.status = 'active'
         subscription.current_period_start = start_time
-        subscription.current_period_end = start_time + timedelta(days=30)
+        subscription.current_period_end = start_time + timedelta(days=days_for_cycle(subscription.billing_cycle))
         subscription.pending_plan = None
         subscription.pending_plan_starts_at = None
         subscription.cancel_at_period_end = False
@@ -212,22 +223,8 @@ def can_use_feature(user: User, feature_code: str) -> bool:
     plan_code = get_effective_plan_code(user)
     feature_code = (feature_code or '').strip().lower()
 
-    if plan_code == 'business':
+    if plan_code in {'pro', 'business'}:
         return True
-
-    if plan_code == 'pro':
-        allowed = {
-            'customer_management',
-            'basic_invoicing',
-            'inventory_core',
-            'advanced_analytics',
-            'dashboard_analytics',
-            'integrations',
-            'advanced_reports',
-            'team_management',
-            'hr_basic',
-        }
-        return feature_code in allowed
 
     free_allowed = {
         'customer_management',

@@ -23,7 +23,7 @@ from .models import (
     TenantSubscription,
     WebhookEvent,
 )
-from .services import invalidate_subscription_cache
+from .services import days_for_cycle, invalidate_subscription_cache
 from integration.tasks import send_async_email_notification
 
 User = get_user_model()
@@ -412,18 +412,20 @@ Cenvora Team
             return {'status': 'ignored', 'reason': 'unverified_success'}
 
     tenant = payment.tenant
+    now = timezone.now()
+    cycle_delta = timedelta(days=days_for_cycle(payment.billing_cycle))
     subscription, _created = TenantSubscription.objects.get_or_create(
         tenant=tenant,
         defaults={
             'plan': payment.plan,
+            'billing_cycle': payment.billing_cycle,
             'status': SubscriptionStatus.ACTIVE,
-            'current_period_start': timezone.now(),
-            'current_period_end': timezone.now() + timedelta(days=30),
+            'current_period_start': now,
+            'current_period_end': now + cycle_delta,
             'cancel_at_period_end': False,
         }
     )
-    
-    now = timezone.now()
+
     payment.status = SubscriptionPaymentStatus.SUCCESS
     payment.cf_payment_id = (
         verified_success_attempt.get('cf_payment_id')
@@ -443,14 +445,18 @@ Cenvora Team
     payment_action = payment.action or SubscriptionPaymentAction.ACTIVATE
     
     if payment_action == SubscriptionPaymentAction.UPGRADE_NOW and active_until:
-        # Instant upgrade: switch plan now, keep cycle end
+        # Instant upgrade: switch plan and start new billing cycle from now.
         subscription.plan = payment.plan
+        subscription.billing_cycle = payment.billing_cycle
         subscription.status = SubscriptionStatus.ACTIVE
+        subscription.current_period_start = now
+        subscription.current_period_end = now + cycle_delta
         subscription.cancel_at_period_end = False
         subscription.pending_plan = None
         subscription.pending_plan_starts_at = None
         subscription.save(update_fields=[
-            'plan', 'status', 'cancel_at_period_end', 'pending_plan', 'pending_plan_starts_at', 'updated_at'
+            'plan', 'billing_cycle', 'status', 'current_period_start', 'current_period_end',
+            'cancel_at_period_end', 'pending_plan', 'pending_plan_starts_at', 'updated_at'
         ])
         _sync_legacy_subscription_fields(tenant, payment.plan.code)
         invalidate_subscription_cache(tenant)
@@ -458,29 +464,31 @@ Cenvora Team
     
     elif payment_action == SubscriptionPaymentAction.RENEW and active_until:
         # Renewal: extend current cycle
-        subscription.current_period_end = active_until + timedelta(days=30)
+        subscription.current_period_end = active_until + cycle_delta
+        subscription.billing_cycle = payment.billing_cycle
         subscription.status = SubscriptionStatus.ACTIVE
         subscription.cancel_at_period_end = False
         subscription.pending_plan = None
         subscription.pending_plan_starts_at = None
         subscription.save(update_fields=[
-            'current_period_end', 'status', 'cancel_at_period_end', 'pending_plan', 'pending_plan_starts_at', 'updated_at'
+            'current_period_end', 'billing_cycle', 'status', 'cancel_at_period_end', 'pending_plan', 'pending_plan_starts_at', 'updated_at'
         ])
         _sync_legacy_subscription_fields(tenant, subscription.plan.code)
         invalidate_subscription_cache(tenant)
         action_summary = f"Renewed {subscription.plan.name} plan"
     
     else:
-        # Activate new plan for 30 days (no active cycle or initial activation)
+        # Activate new plan for the purchased billing cycle (no active cycle or initial activation)
         subscription.plan = payment.plan
+        subscription.billing_cycle = payment.billing_cycle
         subscription.status = SubscriptionStatus.ACTIVE
         subscription.current_period_start = now
-        subscription.current_period_end = now + timedelta(days=30)
+        subscription.current_period_end = now + cycle_delta
         subscription.cancel_at_period_end = False
         subscription.pending_plan = None
         subscription.pending_plan_starts_at = None
         subscription.save(update_fields=[
-            'plan', 'status', 'current_period_start', 'current_period_end',
+            'plan', 'billing_cycle', 'status', 'current_period_start', 'current_period_end',
             'cancel_at_period_end', 'pending_plan', 'pending_plan_starts_at', 'updated_at'
         ])
         _sync_legacy_subscription_fields(tenant, payment.plan.code)

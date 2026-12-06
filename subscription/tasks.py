@@ -77,7 +77,7 @@ def _queue_professional_expiry_email(subscription: TenantSubscription, status_ke
 
     recipient_name = tenant.first_name or tenant.business_name or tenant.username or 'Customer'
     plan_name = getattr(subscription.plan, 'name', plan_code.title() or 'Current')
-    profile_url = 'https://cenvora.app/profile'
+    profile_url = 'https://cenvora.co.in/profile'
     expires_at_text = timezone.localtime(period_end).strftime('%d %b %Y, %I:%M %p')
 
     if status_key == 'expiring_24h':
@@ -95,7 +95,7 @@ Manage your subscription here: {profile_url}
 
 Regards,
 Cenvora Billing Team
-support@cenvora.app
+support@cenvora.co.in
 """
     else:
         subject = f"Your {plan_name} Plan Has Expired | Cenvora"
@@ -112,7 +112,7 @@ Manage your subscription here: {profile_url}
 
 Regards,
 Cenvora Billing Team
-support@cenvora.app
+support@cenvora.co.in
 """
 
     send_async_email_notification.delay(
@@ -375,7 +375,7 @@ Hello {payment.tenant.first_name or payment.tenant.username},
 We received a payment for an older/superseded order ({order_id}).
 
 This payment was not applied to change your subscription because a newer payment intent exists.
-Please contact support@cenvora.app so we can help with refund/reconciliation.
+Please contact support@cenvora.co.in so we can help with refund/reconciliation.
 
 Best regards,
 Cenvora Team
@@ -679,7 +679,7 @@ def send_payment_status_email(self, payment_id: int, status_key: str, action_sum
     order_id = payment.order_id
     plan_name = payment.plan.name
     amount = str(payment.amount)
-    profile_url = 'https://cenvora.app/profile'
+    profile_url = 'https://cenvora.co.in/profile'
 
     if status_key == 'pending':
         subject = 'Payment Received and Pending Confirmation - Cenvora'
@@ -698,7 +698,7 @@ You can also check your latest status here: {profile_url}
 
 Regards,
 Cenvora Billing Team
-support@cenvora.app
+support@cenvora.co.in
 """
     elif status_key == 'success':
         subject = 'Payment Successful - Cenvora'
@@ -719,7 +719,7 @@ You can review your subscription details here: {profile_url}
 
 Regards,
 Cenvora Billing Team
-support@cenvora.app
+support@cenvora.co.in
 """
     else:
         subject = 'Payment Failed - Cenvora'
@@ -740,7 +740,7 @@ Retry here: {profile_url}
 
 Regards,
 Cenvora Billing Team
-support@cenvora.app
+support@cenvora.co.in
 """
 
     send_async_email_notification.delay(
@@ -853,7 +853,7 @@ Hello {subscription.tenant.first_name or subscription.tenant.username},
 
 Your subscription has expired and you have been downgraded to the Free plan.
 
-To upgrade again, visit: https://cenvora.app/profile
+To upgrade again, visit: https://cenvora.co.in/profile
 
 Best regards,
 Cenvora Team

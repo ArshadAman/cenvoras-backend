@@ -789,7 +789,7 @@ def create_plan_payment_order(request):
 	customer_phone = raw_digits if len(raw_digits) == 10 else '9999999999'
 
 	raw_email = str(getattr(tenant, 'email', '') or '').strip()
-	customer_email = raw_email if ('@' in raw_email and '.' in raw_email.split('@')[-1]) else 'support@cenvora.app'
+	customer_email = raw_email if ('@' in raw_email and '.' in raw_email.split('@')[-1]) else 'support@cenvora.co.in'
 
 	raw_name = str(getattr(tenant, 'business_name', '') or tenant.get_full_name() or 'Cenvora Customer').strip()
 	customer_name = re.sub(r'[^A-Za-z0-9 ._-]', '', raw_name)[:80].strip() or 'Cenvora Customer'

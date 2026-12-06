@@ -344,7 +344,7 @@ CASHFREE_CLIENT_ID = os.environ.get('CASHFREE_CLIENT_ID', '')
 CASHFREE_CLIENT_SECRET = os.environ.get('CASHFREE_CLIENT_SECRET', '')
 CASHFREE_ENV = os.environ.get('CASHFREE_ENV', 'sandbox')  # sandbox | production
 CASHFREE_API_VERSION = os.environ.get('CASHFREE_API_VERSION', '2023-08-01')
-CASHFREE_RETURN_URL = os.environ.get('CASHFREE_RETURN_URL', 'https://cenvora.app/profile')
+CASHFREE_RETURN_URL = os.environ.get('CASHFREE_RETURN_URL', 'https://cenvora.co.in/profile')
 CASHFREE_WEBHOOK_URL = os.environ.get('CASHFREE_WEBHOOK_URL', 'https://api.cenvora.co.in/api/subscription/webhooks/cashfree/')
 # Cashfree SDK webhook verification typically uses PG client secret.
 # Keep webhook secret override for flexibility, but fallback to client secret by default.

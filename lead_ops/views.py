@@ -355,7 +355,22 @@ class LeadViewSet(viewsets.ModelViewSet):
             qs = qs.filter(campaign_id=campaign_id)
         lead_status = self.request.query_params.get('status')
         if lead_status:
-            qs = qs.filter(status=lead_status)
+            statuses = [s.strip() for s in lead_status.split(',') if s.strip()]
+            if len(statuses) == 1:
+                qs = qs.filter(status=statuses[0])
+            elif statuses:
+                qs = qs.filter(status__in=statuses)
+        outcome = self.request.query_params.get('outcome')
+        if outcome:
+            qs = qs.filter(latest_call_outcome=outcome)
+        search = (self.request.query_params.get('search') or '').strip()
+        if search:
+            qs = qs.filter(
+                Q(name__icontains=search)
+                | Q(phone__icontains=search)
+                | Q(email__icontains=search)
+                | Q(company__icontains=search)
+            )
         caller_id = self.request.query_params.get('assigned_caller')
         if caller_id:
             qs = qs.filter(assigned_caller_id=caller_id)

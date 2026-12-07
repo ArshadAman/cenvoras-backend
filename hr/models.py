@@ -23,6 +23,7 @@ class Department(models.Model):
         related_name='hr_departments',
     )
     name = models.CharField(max_length=100)
+    lead_ops_enabled = models.BooleanField(default=False)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

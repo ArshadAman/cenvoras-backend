@@ -82,6 +82,7 @@ INSTALLED_APPS = [
     'audit_log',
     'references',
     'hr',
+    'lead_ops',
     'cloudinary',
     'cloudinary_storage',
     'dbbackup',

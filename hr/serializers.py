@@ -18,7 +18,7 @@ from .models import (
 class DepartmentSerializer(serializers.ModelSerializer):
     class Meta:
         model = Department
-        fields = ['id', 'name', 'created_at']
+        fields = ['id', 'name', 'lead_ops_enabled', 'created_at']
         read_only_fields = ['id', 'created_at']
 
     def validate_name(self, value):

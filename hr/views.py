@@ -355,6 +355,57 @@ class EmployeeViewSet(viewsets.ModelViewSet):
                          'warnings': correction_warnings(corr.amount, corr.breakdown, employee.tenant,
                                                          (corr.target_year, corr.target_month))})
 
+    @staticmethod
+    def _dispatch_portal_credentials_email(email, full_name, password, tenant):
+        """Send portal login credentials via Celery when available, or synchronously."""
+        from django.conf import settings
+        from hr.tasks import send_employee_account_creation_email
+
+        use_celery = bool(getattr(settings, 'CELERY_BROKER_URL', None)) and not getattr(settings, 'CELERY_TASK_ALWAYS_EAGER', False)
+        business_name = getattr(tenant, 'business_name', None) or 'Cenvoras'
+        try:
+            if use_celery:
+                send_employee_account_creation_email.delay(email, full_name, password, business_name)
+            else:
+                send_employee_account_creation_email(email, full_name, password, business_name)
+        except Exception as e:
+            logger.warning(f"Failed to send employee account creation email: {e}")
+
+    @classmethod
+    def _provision_portal_user(cls, employee, tenant, email):
+        """Create and link a portal User(role='employee') if email is available and unused."""
+        from django.contrib.auth import get_user_model
+        import secrets
+        import string
+
+        User = get_user_model()
+        if User.objects.filter(username=email).exists() or User.objects.filter(email=email).exists():
+            return None, 'A user account with this email already exists.'
+
+        parts = (employee.full_name or '').strip().split(maxsplit=1)
+        first_name = parts[0] if parts else ''
+        last_name = parts[1] if len(parts) > 1 else ''
+        alphabet = string.ascii_letters + string.digits
+        password = ''.join(secrets.choice(alphabet) for _ in range(10))
+
+        user = User.objects.create_user(
+            username=email,
+            email=email,
+            first_name=first_name,
+            last_name=last_name,
+            password=password,
+            role='employee',
+            parent=tenant,
+        )
+        employee.user = user
+        update_fields = ['user']
+        if not employee.personal_email:
+            employee.personal_email = email
+            update_fields.append('personal_email')
+        employee.save(update_fields=update_fields)
+        cls._dispatch_portal_credentials_email(email, employee.full_name, password, tenant)
+        return user, None
+
     @action(detail=True, methods=['post'], url_path='create-portal-login')
     def create_portal_login(self, request, pk=None):
         """Create and link a User(role='employee', parent=active_tenant) for an Employee without a portal login."""
@@ -378,53 +429,10 @@ class EmployeeViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        from django.contrib.auth import get_user_model
-        from django.conf import settings
-        from hr.tasks import send_employee_account_creation_email
-        import random
-        import string
-
-        User = get_user_model()
-        if User.objects.filter(username=email).exists() or User.objects.filter(email=email).exists():
-            return Response(
-                {'error': 'A user account with this email already exists.'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
         tenant = getattr(request.user, 'active_tenant', request.user)
-        parts = (employee.full_name or '').strip().split(maxsplit=1)
-        first_name = parts[0] if parts else ''
-        last_name = parts[1] if len(parts) > 1 else ''
-        password = ''.join(random.choices(string.ascii_letters + string.digits, k=10))
-
-        user = User.objects.create_user(
-            username=email,
-            email=email,
-            first_name=first_name,
-            last_name=last_name,
-            password=password,
-            role='employee',
-            parent=tenant,
-        )
-        employee.user = user
-        update_fields = ['user']
-        if not employee.personal_email:
-            employee.personal_email = email
-            update_fields.append('personal_email')
-        employee.save(update_fields=update_fields)
-
-        use_celery = bool(getattr(settings, 'CELERY_BROKER_URL', None)) and not getattr(settings, 'CELERY_TASK_ALWAYS_EAGER', False)
-        try:
-            if use_celery:
-                send_employee_account_creation_email.delay(
-                    email, employee.full_name, password, tenant.business_name or "Cenvoras"
-                )
-            else:
-                send_employee_account_creation_email(
-                    email, employee.full_name, password, tenant.business_name or "Cenvoras"
-                )
-        except Exception as e:
-            logger.warning(f"Failed to send employee account creation email: {e}")
+        user, err = self._provision_portal_user(employee, tenant, email)
+        if err:
+            return Response({'error': err}, status=status.HTTP_400_BAD_REQUEST)
 
         audit_service.log_update(
             request,
@@ -443,6 +451,61 @@ class EmployeeViewSet(viewsets.ModelViewSet):
             status=status.HTTP_201_CREATED,
         )
 
+    @action(detail=True, methods=['post'], url_path='reset-portal-password')
+    def reset_portal_password(self, request, pk=None):
+        """Reset an employee's portal User password and email the new credentials."""
+        if getattr(request.user, 'role', None) not in ('admin', 'hr', 'manager'):
+            return Response(
+                {'error': 'Only admin, HR, or manager can reset employee portal passwords.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        employee = self.get_object()
+        if employee.user is None:
+            return Response(
+                {'error': 'Employee does not have a portal login yet.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        custom_password = (request.data.get('password') or '').strip()
+        if custom_password:
+            if len(custom_password) < 8:
+                return Response(
+                    {'error': 'Password must be at least 8 characters.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            new_password = custom_password
+        else:
+            import secrets
+            import string
+            alphabet = string.ascii_letters + string.digits
+            new_password = ''.join(secrets.choice(alphabet) for _ in range(10))
+
+        user = employee.user
+        user.set_password(new_password)
+        user.save(update_fields=['password'])
+
+        tenant = getattr(request.user, 'active_tenant', request.user)
+        email = (user.email or employee.personal_email or '').strip()
+        if email:
+            self._dispatch_portal_credentials_email(email, employee.full_name, new_password, tenant)
+
+        audit_service.log_update(
+            request,
+            employee,
+            before={'portal_password_reset': False},
+            after={'portal_password_reset': True, 'user_id': str(user.id)},
+        )
+
+        return Response(
+            {
+                'message': f'Portal password reset for {employee.full_name}.',
+                'email': email,
+                'temporary_password': new_password,
+            },
+            status=status.HTTP_200_OK,
+        )
+
     def perform_create(self, serializer):
         tenant = getattr(self.request.user, 'active_tenant', self.request.user)
         
@@ -451,38 +514,7 @@ class EmployeeViewSet(viewsets.ModelViewSet):
         
         # Automatically create user if personal_email is provided
         if instance.personal_email and not instance.user:
-            from django.contrib.auth import get_user_model
-            from hr.tasks import send_employee_account_creation_email
-            import random
-            import string
-            User = get_user_model()
-            username = instance.personal_email
-            parts = (instance.full_name or '').strip().split(maxsplit=1)
-            first_name = parts[0] if parts else ''
-            last_name = parts[1] if len(parts) > 1 else ''
-            
-            password = ''.join(random.choices(string.ascii_letters + string.digits, k=10))
-            user = User.objects.create_user(
-                username=username,
-                email=instance.personal_email,
-                first_name=first_name,
-                last_name=last_name,
-                password=password,
-                role='employee',
-                parent=tenant
-            )
-            instance.user = user
-            instance.save(update_fields=['user'])
-            
-            from django.conf import settings
-            use_celery = bool(getattr(settings, 'CELERY_BROKER_URL', None)) and not getattr(settings, 'CELERY_TASK_ALWAYS_EAGER', False)
-            try:
-                if use_celery:
-                    send_employee_account_creation_email.delay(instance.personal_email, instance.full_name, password, tenant.business_name or "Cenvoras")
-                else:
-                    send_employee_account_creation_email(instance.personal_email, instance.full_name, password, tenant.business_name or "Cenvoras")
-            except Exception as e:
-                logger.warning(f"Failed to send employee account creation email: {e}")
+            self._provision_portal_user(instance, tenant, instance.personal_email.strip())
 
         # Automatic branded offer letter dispatch if enabled in HRMSSettings
         settings_obj = getattr(tenant, 'hrms_settings', None)
@@ -537,6 +569,9 @@ class EmployeeViewSet(viewsets.ModelViewSet):
             'designation_id': str(instance.designation_id) if instance.designation_id else None,
         }
         updated = serializer.save()
+        if updated.personal_email and not updated.user:
+            tenant = getattr(self.request.user, 'active_tenant', self.request.user)
+            self._provision_portal_user(updated, tenant, updated.personal_email.strip())
         if updated.user and updated.full_name:
             parts = updated.full_name.strip().split(maxsplit=1)
             first_name = parts[0] if parts else ''

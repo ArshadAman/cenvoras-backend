@@ -459,3 +459,43 @@ class LeadOpsTests(APITestCase):
         # Outsider blocked from lead-ops API
         res_api_blocked = self.client.get(reverse('lead-ops-lead-list'))
         self.assertEqual(res_api_blocked.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_auto_portal_login_on_update_and_password_reset(self):
+        # Create employee without email (no user yet)
+        emp_no_login = Employee.objects.create(
+            tenant=self.tenant1,
+            employee_code='EMP-NOEMAIL',
+            full_name='No Email Emp',
+            date_of_birth='1995-01-01',
+            date_of_joining='2024-01-01',
+            gender='M',
+            employment_type='full_time',
+            department=self.dept_sales,
+            designation=self.desig,
+            work_state='Karnataka',
+        )
+        self.assertIsNone(emp_no_login.user)
+
+        # Updating employee with personal_email auto-provisions portal login
+        self.client.force_authenticate(user=self.manager1)
+        patch_url = f'/api/hr/employees/{emp_no_login.id}/'
+        res_patch = self.client.patch(patch_url, {'personal_email': 'autoprovision@test.com'}, format='json')
+        self.assertEqual(res_patch.status_code, status.HTTP_200_OK)
+        emp_no_login.refresh_from_db()
+        self.assertIsNotNone(emp_no_login.user)
+        self.assertEqual(emp_no_login.user.email, 'autoprovision@test.com')
+
+        # Employee role cannot reset another employee's password
+        reset_url = f'/api/hr/employees/{emp_no_login.id}/reset-portal-password/'
+        self.client.force_authenticate(user=self.emp_user1)
+        res_forbidden = self.client.post(reset_url, {}, format='json')
+        self.assertEqual(res_forbidden.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Manager resets portal password and returns temporary_password
+        self.client.force_authenticate(user=self.manager1)
+        res_reset = self.client.post(reset_url, {}, format='json')
+        self.assertEqual(res_reset.status_code, status.HTTP_200_OK)
+        temp_pw = res_reset.data['temporary_password']
+        self.assertTrue(len(temp_pw) >= 8)
+        emp_no_login.user.refresh_from_db()
+        self.assertTrue(emp_no_login.user.check_password(temp_pw))

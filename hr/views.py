@@ -355,6 +355,94 @@ class EmployeeViewSet(viewsets.ModelViewSet):
                          'warnings': correction_warnings(corr.amount, corr.breakdown, employee.tenant,
                                                          (corr.target_year, corr.target_month))})
 
+    @action(detail=True, methods=['post'], url_path='create-portal-login')
+    def create_portal_login(self, request, pk=None):
+        """Create and link a User(role='employee', parent=active_tenant) for an Employee without a portal login."""
+        if getattr(request.user, 'role', None) not in ('admin', 'hr', 'manager'):
+            return Response(
+                {'error': 'Only admin, HR, or manager can create employee portal logins.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        employee = self.get_object()
+        if employee.user is not None:
+            return Response(
+                {'error': 'Employee already has a portal login.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        email = (request.data.get('email') or employee.personal_email or '').strip()
+        if not email:
+            return Response(
+                {'error': 'Personal email is required to create a portal login.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        from django.contrib.auth import get_user_model
+        from django.conf import settings
+        from hr.tasks import send_employee_account_creation_email
+        import random
+        import string
+
+        User = get_user_model()
+        if User.objects.filter(username=email).exists() or User.objects.filter(email=email).exists():
+            return Response(
+                {'error': 'A user account with this email already exists.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        tenant = getattr(request.user, 'active_tenant', request.user)
+        parts = (employee.full_name or '').strip().split(maxsplit=1)
+        first_name = parts[0] if parts else ''
+        last_name = parts[1] if len(parts) > 1 else ''
+        password = ''.join(random.choices(string.ascii_letters + string.digits, k=10))
+
+        user = User.objects.create_user(
+            username=email,
+            email=email,
+            first_name=first_name,
+            last_name=last_name,
+            password=password,
+            role='employee',
+            parent=tenant,
+        )
+        employee.user = user
+        update_fields = ['user']
+        if not employee.personal_email:
+            employee.personal_email = email
+            update_fields.append('personal_email')
+        employee.save(update_fields=update_fields)
+
+        use_celery = bool(getattr(settings, 'CELERY_BROKER_URL', None)) and not getattr(settings, 'CELERY_TASK_ALWAYS_EAGER', False)
+        try:
+            if use_celery:
+                send_employee_account_creation_email.delay(
+                    email, employee.full_name, password, tenant.business_name or "Cenvoras"
+                )
+            else:
+                send_employee_account_creation_email(
+                    email, employee.full_name, password, tenant.business_name or "Cenvoras"
+                )
+        except Exception as e:
+            logger.warning(f"Failed to send employee account creation email: {e}")
+
+        audit_service.log_update(
+            request,
+            employee,
+            before={'user_id': None},
+            after={'user_id': str(user.id), 'username': user.username},
+        )
+
+        return Response(
+            {
+                'message': 'Portal login created and credentials sent.',
+                'employee_id': str(employee.id),
+                'user_id': str(user.id),
+                'username': user.username,
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
     def perform_create(self, serializer):
         tenant = getattr(self.request.user, 'active_tenant', self.request.user)
         

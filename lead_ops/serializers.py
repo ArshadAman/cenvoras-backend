@@ -177,6 +177,7 @@ class LeadSerializer(serializers.ModelSerializer):
     assigned_caller_name = serializers.CharField(source='assigned_caller.full_name', read_only=True, default=None)
     assigned_closer_name = serializers.CharField(source='assigned_closer.full_name', read_only=True, default=None)
     called_by_name = serializers.CharField(source='called_by.full_name', read_only=True, default=None)
+    call_count = serializers.SerializerMethodField()
     call_logs = LeadCallLogSerializer(many=True, read_only=True)
     stages = LeadStageProgressSerializer(many=True, read_only=True)
 
@@ -185,7 +186,7 @@ class LeadSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'tenant', 'campaign', 'name', 'phone', 'email', 'company', 'source',
             'metadata', 'status', 'latest_call_outcome', 'call_notes', 'called_at',
-            'called_by', 'called_by_name', 'assigned_caller', 'assigned_caller_name',
+            'called_by', 'called_by_name', 'call_count', 'assigned_caller', 'assigned_caller_name',
             'assigned_closer', 'assigned_closer_name', 'approved_by', 'approved_at',
             'created_by', 'updated_by', 'locked_by_manager',
             'call_logs', 'stages', 'created_at', 'updated_at',
@@ -194,6 +195,9 @@ class LeadSerializer(serializers.ModelSerializer):
             'id', 'tenant', 'called_at', 'called_by', 'approved_by', 'approved_at',
             'created_by', 'updated_by', 'created_at', 'updated_at',
         ]
+
+    def get_call_count(self, obj):
+        return len(obj.call_logs.all())
 
     def validate_campaign(self, value):
         request = self.context.get('request')

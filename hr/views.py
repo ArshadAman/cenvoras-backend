@@ -356,7 +356,7 @@ class EmployeeViewSet(viewsets.ModelViewSet):
                                                          (corr.target_year, corr.target_month))})
 
     @staticmethod
-    def _dispatch_portal_credentials_email(email, full_name, password, tenant):
+    def _dispatch_portal_credentials_email(email, full_name, password, tenant, employee_id=None):
         """Send portal login credentials via Celery when available, or synchronously."""
         from django.conf import settings
         from hr.tasks import send_employee_account_creation_email
@@ -365,22 +365,36 @@ class EmployeeViewSet(viewsets.ModelViewSet):
         business_name = getattr(tenant, 'business_name', None) or 'Cenvoras'
         try:
             if use_celery:
-                send_employee_account_creation_email.delay(email, full_name, password, business_name)
+                send_employee_account_creation_email.delay(
+                    email, full_name, password, business_name,
+                    tenant_id=str(tenant.id),
+                    employee_id=str(employee_id) if employee_id else None,
+                )
             else:
-                send_employee_account_creation_email(email, full_name, password, business_name)
+                send_employee_account_creation_email(
+                    email, full_name, password, business_name,
+                    tenant_id=str(tenant.id),
+                    employee_id=str(employee_id) if employee_id else None,
+                )
         except Exception as e:
             logger.warning(f"Failed to send employee account creation email: {e}")
 
     @classmethod
     def _provision_portal_user(cls, employee, tenant, email):
-        """Create and link a portal User(role='employee') if email is available and unused."""
+        """Create and link a portal User(role='employee') if email is available within the tenant."""
         from django.contrib.auth import get_user_model
+        from django.db.models import Q
         import secrets
         import string
 
         User = get_user_model()
-        if User.objects.filter(username=email).exists() or User.objects.filter(email=email).exists():
-            return None, 'A user account with this email already exists.'
+        email = (email or '').strip().lower()
+        username = f"{tenant.id}:{email}"
+        if (
+            User.objects.filter(username=username).exists()
+            or User.objects.filter(Q(id=tenant.id) | Q(parent=tenant), email__iexact=email).exists()
+        ):
+            return None, 'A user account with this email already exists in your organization.'
 
         parts = (employee.full_name or '').strip().split(maxsplit=1)
         first_name = parts[0] if parts else ''
@@ -389,7 +403,7 @@ class EmployeeViewSet(viewsets.ModelViewSet):
         password = ''.join(secrets.choice(alphabet) for _ in range(10))
 
         user = User.objects.create_user(
-            username=email,
+            username=username,
             email=email,
             first_name=first_name,
             last_name=last_name,
@@ -403,7 +417,7 @@ class EmployeeViewSet(viewsets.ModelViewSet):
             employee.personal_email = email
             update_fields.append('personal_email')
         employee.save(update_fields=update_fields)
-        cls._dispatch_portal_credentials_email(email, employee.full_name, password, tenant)
+        cls._dispatch_portal_credentials_email(email, employee.full_name, password, tenant, employee_id=employee.id)
         return user, None
 
     @action(detail=True, methods=['post'], url_path='create-portal-login')
@@ -467,6 +481,13 @@ class EmployeeViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        tenant = getattr(request.user, 'active_tenant', request.user)
+        if getattr(employee.user, 'role', None) != 'employee' or employee.user.parent_id != tenant.id:
+            return Response(
+                {'error': 'Can only reset portal passwords for tenant employee accounts.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
         custom_password = (request.data.get('password') or '').strip()
         if custom_password:
             if len(custom_password) < 8:
@@ -488,7 +509,7 @@ class EmployeeViewSet(viewsets.ModelViewSet):
         tenant = getattr(request.user, 'active_tenant', request.user)
         email = (user.email or employee.personal_email or '').strip()
         if email:
-            self._dispatch_portal_credentials_email(email, employee.full_name, new_password, tenant)
+            self._dispatch_portal_credentials_email(email, employee.full_name, new_password, tenant, employee_id=employee.id)
 
         audit_service.log_update(
             request,
@@ -1166,6 +1187,9 @@ class AttendanceViewSet(viewsets.ModelViewSet):
         except Employee.DoesNotExist:
             return Response({'error': 'Employee not found.'}, status=status.HTTP_404_NOT_FOUND)
 
+        if getattr(request.user, 'role', None) == 'employee' and emp.user_id != request.user.id:
+            return Response({'error': 'Employees can only view their own attendance summary.'}, status=status.HTTP_403_FORBIDDEN)
+
         import calendar, datetime
         today = timezone.now().date()
         year = int(request.query_params.get('year', today.year))
@@ -1312,20 +1336,20 @@ class AttendanceViewSet(viewsets.ModelViewSet):
     def today_status(self, request):
         user = request.user
         today = timezone.now().date()
+        tenant = getattr(user, 'active_tenant', user)
         emp = None
         if user.role == 'employee':
-            emp = Employee.objects.filter(user=user).first()
-            if not emp:
-                emp = Employee.objects.filter(personal_email=user.email).first()
+            emp = Employee.objects.filter(tenant=tenant, user=user).first()
+            if not emp and getattr(user, 'email', None):
+                emp = Employee.objects.filter(tenant=tenant, personal_email__iexact=user.email).first()
         else:
-            tenant = getattr(user, 'active_tenant', user)
             emp_id = request.query_params.get('employee_id')
             if emp_id:
                 emp = Employee.objects.filter(tenant=tenant, id=emp_id).first()
             if not emp:
                 emp = Employee.objects.filter(tenant=tenant, user=user).first()
-                if not emp:
-                    emp = Employee.objects.filter(tenant=tenant, personal_email=user.email).first()
+                if not emp and getattr(user, 'email', None):
+                    emp = Employee.objects.filter(tenant=tenant, personal_email__iexact=user.email).first()
         
         if not emp:
             return Response({
@@ -1368,16 +1392,10 @@ class AttendanceViewSet(viewsets.ModelViewSet):
     def check_in(self, request):
         user = request.user
         today = timezone.now().date()
-        emp = None
-        if user.role == 'employee':
-            emp = Employee.objects.filter(user=user).first()
-            if not emp:
-                emp = Employee.objects.filter(personal_email=user.email).first()
-        else:
-            tenant = getattr(user, 'active_tenant', user)
-            emp = Employee.objects.filter(tenant=tenant, user=user).first()
-            if not emp:
-                emp = Employee.objects.filter(tenant=tenant, personal_email=user.email).first()
+        tenant = getattr(user, 'active_tenant', user)
+        emp = Employee.objects.filter(tenant=tenant, user=user).first()
+        if not emp and getattr(user, 'email', None):
+            emp = Employee.objects.filter(tenant=tenant, personal_email__iexact=user.email).first()
 
         if not emp:
             return Response({'error': 'No employee profile linked to your user account.'}, status=400)
@@ -1417,16 +1435,10 @@ class AttendanceViewSet(viewsets.ModelViewSet):
     def check_out(self, request):
         user = request.user
         today = timezone.now().date()
-        emp = None
-        if user.role == 'employee':
-            emp = Employee.objects.filter(user=user).first()
-            if not emp:
-                emp = Employee.objects.filter(personal_email=user.email).first()
-        else:
-            tenant = getattr(user, 'active_tenant', user)
-            emp = Employee.objects.filter(tenant=tenant, user=user).first()
-            if not emp:
-                emp = Employee.objects.filter(tenant=tenant, personal_email=user.email).first()
+        tenant = getattr(user, 'active_tenant', user)
+        emp = Employee.objects.filter(tenant=tenant, user=user).first()
+        if not emp and getattr(user, 'email', None):
+            emp = Employee.objects.filter(tenant=tenant, personal_email__iexact=user.email).first()
 
         if not emp:
             return Response({'error': 'No employee profile linked to your user account.'}, status=400)
@@ -1582,14 +1594,14 @@ class LeaveBalanceViewSet(viewsets.ModelViewSet):
         )
         annotation = Coalesce(Subquery(used_subquery, output_field=DecimalField(max_digits=7, decimal_places=2)), Decimal('0.00'))
 
+        tenant = getattr(user, 'active_tenant', user)
         if user.role == 'employee':
-            emp = Employee.objects.filter(user=user).first()
-            if not emp:
-                emp = Employee.objects.filter(personal_email=user.email).first()
+            emp = Employee.objects.filter(tenant=tenant, user=user).first()
+            if not emp and getattr(user, 'email', None):
+                emp = Employee.objects.filter(tenant=tenant, personal_email__iexact=user.email).first()
             if emp:
                 return LeaveBalance.objects.filter(employee=emp).select_related('employee', 'leave_type').annotate(annotated_used_days=annotation).order_by('leave_type__name')
-            return LeaveBalance.objects.filter(employee__user=user).select_related('employee', 'leave_type').annotate(annotated_used_days=annotation).order_by('leave_type__name')
-        tenant = getattr(user, 'active_tenant', user)
+            return LeaveBalance.objects.filter(employee__tenant=tenant, employee__user=user).select_related('employee', 'leave_type').annotate(annotated_used_days=annotation).order_by('leave_type__name')
         return LeaveBalance.objects.filter(employee__tenant=tenant).select_related('employee', 'leave_type').annotate(annotated_used_days=annotation).order_by('leave_type__name')
 
     def list(self, request, *args, **kwargs):
@@ -1839,6 +1851,7 @@ class SalaryStructureViewSet(viewsets.ModelViewSet):
     """
     serializer_class = SalaryStructureSerializer
     permission_classes = [permissions.IsAuthenticated, HRPermission]
+    payroll_action = True
 
     def get_queryset(self):
         tenant = getattr(self.request.user, 'active_tenant', self.request.user)
@@ -1870,6 +1883,7 @@ class SalaryAssignmentViewSet(viewsets.ModelViewSet):
     """
     serializer_class = EmployeeSalaryAssignmentSerializer
     permission_classes = [permissions.IsAuthenticated, HRPermission]
+    payroll_action = True
 
     def get_queryset(self):
         tenant = getattr(self.request.user, 'active_tenant', self.request.user)
@@ -2690,7 +2704,7 @@ from .serializers import EmployeeTaskSerializer, EmployeeQuerySerializer
 
 class EmployeeTaskViewSet(viewsets.ModelViewSet):
     serializer_class = EmployeeTaskSerializer
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, HRPermission]
 
     def get_queryset(self):
         user = self.request.user
@@ -2733,7 +2747,7 @@ class EmployeeTaskViewSet(viewsets.ModelViewSet):
 
 class EmployeeQueryViewSet(viewsets.ModelViewSet):
     serializer_class = EmployeeQuerySerializer
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, HRPermission]
 
     def get_queryset(self):
         user = self.request.user
@@ -2747,8 +2761,9 @@ class EmployeeQueryViewSet(viewsets.ModelViewSet):
         if user.role != 'employee':
             raise ValidationError("Only employees can create queries.")
         
+        tenant = getattr(user, 'active_tenant', user)
         try:
-            employee = Employee.objects.get(user=user)
+            employee = Employee.objects.get(tenant=tenant, user=user)
         except Employee.DoesNotExist:
             raise ValidationError("Employee profile not found.")
             
@@ -2779,7 +2794,15 @@ from .serializers import EmployeeNotificationSerializer
 
 class EmployeeNotificationViewSet(viewsets.ModelViewSet):
     serializer_class = EmployeeNotificationSerializer
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, HRPermission]
+
+    def perform_destroy(self, instance):
+        if getattr(self.request.user, 'role', None) == 'employee' or (
+            instance.employee_id is None and getattr(self.request.user, 'role', None) == 'employee'
+        ):
+            from rest_framework.exceptions import PermissionDenied
+            raise PermissionDenied("Employees cannot delete notifications or company-wide broadcasts.")
+        instance.delete()
 
     def get_queryset(self):
         user = self.request.user
@@ -2787,7 +2810,7 @@ class EmployeeNotificationViewSet(viewsets.ModelViewSet):
         
         if user.role == 'employee':
             try:
-                employee = Employee.objects.get(user=user)
+                employee = Employee.objects.get(tenant=tenant, user=user)
                 return EmployeeNotification.objects.filter(
                     tenant=tenant
                 ).filter(
@@ -2910,6 +2933,7 @@ class EmployeeSalaryHistoryViewSet(viewsets.ReadOnlyModelViewSet):
     """
     serializer_class = EmployeeSalaryHistorySerializer
     permission_classes = [permissions.IsAuthenticated, HRPermission]
+    payroll_action = True
 
     def get_queryset(self):
         user = self.request.user
@@ -3028,6 +3052,7 @@ class PayrollExceptionViewSet(viewsets.ReadOnlyModelViewSet):
     """
     serializer_class = PayrollExceptionSerializer
     permission_classes = [permissions.IsAuthenticated, HRPermission]
+    payroll_action = True
 
     def get_queryset(self):
         tenant = getattr(self.request.user, 'active_tenant', self.request.user)
@@ -3123,6 +3148,11 @@ class HRDocumentViewSet(viewsets.ModelViewSet):
     def perform_create(self, serializer):
         user = self.request.user
         tenant = getattr(user, 'active_tenant', user)
+        if getattr(user, 'role', None) == 'employee':
+            target_emp = serializer.validated_data.get('employee')
+            if target_emp and target_emp.user_id != user.id:
+                from rest_framework.exceptions import PermissionDenied
+                raise PermissionDenied("Employees can only upload documents for their own profile.")
         serializer.save(tenant=tenant, uploaded_by=user)
 
     @action(detail=True, methods=['get'])
@@ -3156,6 +3186,7 @@ class HRMSSettingsView(APIView):
     Get or update global HRMS Settings for the tenant.
     """
     permission_classes = [permissions.IsAuthenticated, HRPermission]
+    payroll_action = True
 
     def get(self, request, *args, **kwargs):
         tenant = getattr(request.user, 'active_tenant', request.user)
@@ -3182,6 +3213,7 @@ class HRReportsView(APIView):
     - Statutory Summary (PF / ESI / PT / TDS)
     """
     permission_classes = [permissions.IsAuthenticated, HRPermission]
+    payroll_action = True
 
     def get(self, request, *args, **kwargs):
         tenant = getattr(request.user, 'active_tenant', request.user)
@@ -3387,6 +3419,7 @@ class EmployeeAllowanceBonusViewSet(viewsets.ModelViewSet):
     """
     serializer_class = EmployeeAllowanceBonusSerializer
     permission_classes = [permissions.IsAuthenticated, HRPermission]
+    payroll_action = True
 
     def get_queryset(self):
         user = self.request.user
@@ -3429,6 +3462,7 @@ class EmployeeTaxDeclarationViewSet(viewsets.ModelViewSet):
     """
     serializer_class = EmployeeTaxDeclarationSerializer
     permission_classes = [permissions.IsAuthenticated, HRPermission]
+    payroll_action = True
 
     def get_queryset(self):
         tenant = getattr(self.request.user, 'active_tenant', self.request.user)

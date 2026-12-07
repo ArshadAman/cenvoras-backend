@@ -59,7 +59,7 @@ def enrich_invoice_draft_entities(user, entities):
             if getattr(customer, 'state', None):
                 data['place_of_supply'] = customer.state
         except (Customer.DoesNotExist, ValueError, TypeError):
-            pass
+            data.pop('customer_id', None)
 
     enriched_items = []
     for raw in data.get('items') or []:
@@ -111,6 +111,13 @@ def enrich_invoice_draft_entities(user, entities):
             })
 
     data['items'] = enriched_items
+    wh_val = data.get('warehouse')
+    if wh_val:
+        try:
+            if not Warehouse.objects.filter(id=wh_val, created_by=tenant).exists():
+                data.pop('warehouse', None)
+        except (ValueError, TypeError):
+            data.pop('warehouse', None)
     if not data.get('warehouse'):
         wh_id = _default_warehouse_id(tenant)
         if wh_id:

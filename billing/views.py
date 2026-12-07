@@ -51,7 +51,7 @@ def purchase_bill_list_create(request):
         if vendor_filter:
             from django.db.models import Q
             from .models import Vendor
-            vend_obj = Vendor.objects.filter(id=vendor_filter).first()
+            vend_obj = Vendor.objects.filter(id=vendor_filter, created_by=tenant).first()
             if vend_obj and vend_obj.name:
                 bills = bills.filter(Q(vendor_id=vendor_filter) | Q(vendor__id=vendor_filter) | Q(vendor_name__iexact=vend_obj.name))
             else:
@@ -174,7 +174,7 @@ def purchase_order_list_create(request):
         if vendor_filter:
             from django.db.models import Q
             from .models import Vendor
-            vend_obj = Vendor.objects.filter(id=vendor_filter).first()
+            vend_obj = Vendor.objects.filter(id=vendor_filter, created_by=tenant).first()
             if vend_obj and vend_obj.name:
                 orders = orders.filter(Q(vendor_id=vendor_filter) | Q(vendor__id=vendor_filter))
             else:
@@ -309,7 +309,7 @@ def sales_invoice_list_create(request):
             customer_id = request.GET.get('customer')
             if customer_id:
                 from .models import Customer
-                cust_obj = Customer.objects.filter(id=customer_id).first()
+                cust_obj = Customer.objects.filter(id=customer_id, created_by=tenant).first()
                 if cust_obj and cust_obj.name:
                     invoices = invoices.filter(
                         Q(customer_id=customer_id) | Q(customer__id=customer_id) |

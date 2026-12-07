@@ -2,6 +2,7 @@ import os
 import tempfile
 
 from celery.result import AsyncResult
+from django.core.cache import cache
 from django.http import FileResponse
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
@@ -9,6 +10,12 @@ from rest_framework.response import Response
 from rest_framework import status
 
 from .tasks import generate_sales_invoice_csv, process_sales_invoice_csv
+
+
+def _verify_task_owner(request, task_id):
+    tenant = getattr(request.user, 'active_tenant', request.user)
+    owner = cache.get(f"task_owner:{task_id}")
+    return owner is not None and str(owner) == str(tenant.id)
 
 
 def _csv_job_status(task_id):
@@ -28,21 +35,23 @@ def _csv_job_status(task_id):
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def export_sales_invoices_csv(request):
+    tenant = getattr(request.user, 'active_tenant', request.user)
     filters = {key: request.query_params.get(key, '') for key in request.query_params.keys()}
     direct = request.query_params.get('direct', '').lower() in ['1', 'true', 'yes']
 
     if direct:
         try:
-            result = generate_sales_invoice_csv(str(request.user.id), filters)
+            result = generate_sales_invoice_csv(str(tenant.id), filters)
             file_path = result.get('file_path')
-            filename = result.get('filename', f'sales-invoices-{request.user.id}.csv')
+            filename = result.get('filename', f'sales-invoices-{tenant.id}.csv')
             if file_path and os.path.exists(file_path):
                 return FileResponse(open(file_path, 'rb'), as_attachment=True, filename=filename)
         except Exception as e:
             return Response({'error': f'Direct CSV export failed: {str(e)}'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
     try:
-        task = generate_sales_invoice_csv.delay(str(request.user.id), filters)
+        task = generate_sales_invoice_csv.delay(str(tenant.id), filters)
+        cache.set(f"task_owner:{task.id}", str(tenant.id), timeout=86400)
         return Response({
             'success': True,
             'message': 'Sales CSV export queued in the background.',
@@ -53,9 +62,9 @@ def export_sales_invoices_csv(request):
     except Exception:
         # Fallback to direct synchronous export if Celery worker/broker is not responding
         try:
-            result = generate_sales_invoice_csv(str(request.user.id), filters)
+            result = generate_sales_invoice_csv(str(tenant.id), filters)
             file_path = result.get('file_path')
-            filename = result.get('filename', f'sales-invoices-{request.user.id}.csv')
+            filename = result.get('filename', f'sales-invoices-{tenant.id}.csv')
             if file_path and os.path.exists(file_path):
                 return FileResponse(open(file_path, 'rb'), as_attachment=True, filename=filename)
         except Exception as e:
@@ -66,12 +75,16 @@ def export_sales_invoices_csv(request):
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def sales_csv_job_status(request, task_id):
+    if not _verify_task_owner(request, task_id):
+        return Response({'error': 'Task not found.'}, status=status.HTTP_404_NOT_FOUND)
     return Response(_csv_job_status(task_id))
 
 
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def download_sales_csv(request, task_id):
+    if not _verify_task_owner(request, task_id):
+        return Response({'error': 'Task not found.'}, status=status.HTTP_404_NOT_FOUND)
     task = AsyncResult(task_id)
     if task.state == 'PENDING':
         return Response({'success': False, 'message': 'Export is still processing.'}, status=status.HTTP_202_ACCEPTED)
@@ -105,7 +118,9 @@ def upload_sales_invoices_csv(request):
     except Exception:
         return Response({'error': 'Unable to store CSV file for background processing.'}, status=status.HTTP_400_BAD_REQUEST)
 
-    task = process_sales_invoice_csv.delay(temp_file.name, str(request.user.id))
+    tenant = getattr(request.user, 'active_tenant', request.user)
+    task = process_sales_invoice_csv.delay(temp_file.name, str(tenant.id))
+    cache.set(f"task_owner:{task.id}", str(tenant.id), timeout=86400)
     return Response({
         'success': True,
         'message': 'Sales CSV import queued in the background.',

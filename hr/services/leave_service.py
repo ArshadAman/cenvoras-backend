@@ -19,6 +19,7 @@ def compute_leave_days(start_date, end_date, employee):
     
     # Pre-fetch holidays to avoid querying inside the loop
     holidays = AttendanceRecord.objects.filter(
+        tenant=employee.tenant,
         employee=employee,
         date__range=(start_date, end_date),
         status='holiday'
@@ -41,6 +42,7 @@ def get_or_init_leave_balance(employee, leave_type, year):
     Requirement 6.2
     """
     balance, created = LeaveBalance.objects.get_or_create(
+        tenant=employee.tenant,
         employee=employee,
         leave_type=leave_type,
         year=year,

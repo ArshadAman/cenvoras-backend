@@ -25,7 +25,8 @@ def send_async_email_notification(self, user_id, to_email, subject, body, relate
     try:
         from django.contrib.auth import get_user_model
         User = get_user_model()
-        user = User.objects.get(id=user_id)
+        raw_user = User.objects.get(id=user_id)
+        user = getattr(raw_user, 'active_tenant', raw_user)
     except Exception as exc:
         logger.error("Email task rejected due to invalid user_id=%s: %s", user_id, exc)
         return {'status': 'failed', 'error': f'invalid_user:{exc}'}
@@ -174,7 +175,8 @@ def send_async_whatsapp_notification(user_id, to_phone, body, related_model='', 
     try:
         from django.contrib.auth import get_user_model
         User = get_user_model()
-        user = User.objects.get(id=user_id)
+        raw_user = User.objects.get(id=user_id)
+        user = getattr(raw_user, 'active_tenant', raw_user)
     except Exception:
         user = None
 
@@ -239,7 +241,8 @@ def send_payment_reminders_for_user(user_id, overdue_days=30):
         from datetime import timedelta
 
         User = get_user_model()
-        user = User.objects.get(id=user_id)
+        raw_user = User.objects.get(id=user_id)
+        user = getattr(raw_user, 'active_tenant', raw_user)
     except Exception as e:
         logger.error(f"send_payment_reminders_for_user failed: {e}")
         return {'status': 'error', 'error': str(e)}

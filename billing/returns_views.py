@@ -9,6 +9,7 @@ from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework import status, serializers
+from cenvoras.serializer_fields import TenantScopedSerializerMixin
 from django.db import transaction
 from django.db.models import F, Sum
 from django.db.models.functions import Greatest
@@ -51,7 +52,8 @@ def remaining_qty_for_invoice(invoice):
 
 # ─── Serializers ──────────────────────────────────────────────
 
-class CreditNoteItemSerializer(serializers.ModelSerializer):
+class CreditNoteItemSerializer(TenantScopedSerializerMixin, serializers.ModelSerializer):
+    tenant_field_map = {'product': 'created_by', 'batch': 'product__created_by'}
     product_name = serializers.CharField(source='product.name', read_only=True)
 
     class Meta:
@@ -66,7 +68,7 @@ STOCK_RETURN_REASONS = ('return', 'defective')
 DRAFT_INVOICE_CN_MSG = 'Finalise the invoice before issuing a credit note against it.'
 
 
-class CreditNoteSerializer(serializers.ModelSerializer):
+class CreditNoteSerializer(TenantScopedSerializerMixin, serializers.ModelSerializer):
     items = CreditNoteItemSerializer(many=True)
     customer_name = serializers.CharField(source='customer.name', read_only=True)
     original_invoice_number = serializers.CharField(source='original_invoice.invoice_number', read_only=True, default=None)
@@ -401,7 +403,8 @@ class CreditNoteSerializer(serializers.ModelSerializer):
         return credit_note
 
 
-class DebitNoteItemSerializer(UQCQuantityMixin, serializers.ModelSerializer):
+class DebitNoteItemSerializer(TenantScopedSerializerMixin, UQCQuantityMixin, serializers.ModelSerializer):
+    tenant_field_map = {'product': 'created_by', 'batch': 'product__created_by'}
     product_name = serializers.CharField(source='product.name', read_only=True)
 
     class Meta:
@@ -410,7 +413,7 @@ class DebitNoteItemSerializer(UQCQuantityMixin, serializers.ModelSerializer):
                   'quantity', 'unit', 'price', 'discount', 'tax', 'amount']
 
 
-class DebitNoteSerializer(serializers.ModelSerializer):
+class DebitNoteSerializer(TenantScopedSerializerMixin, serializers.ModelSerializer):
     items = DebitNoteItemSerializer(many=True)
     original_bill_number = serializers.CharField(source='original_bill.bill_number', read_only=True, default=None)
 

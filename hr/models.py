@@ -261,7 +261,7 @@ class AttendanceRecord(models.Model):
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
-        unique_together = ('employee', 'date')
+        unique_together = ('tenant', 'employee', 'date')
 
     def __str__(self):
         return f'{self.employee} — {self.date} — {self.status}'
@@ -328,6 +328,13 @@ class LeaveBalance(models.Model):
     """
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name='hr_leave_balances',
+    )
     employee = models.ForeignKey(
         Employee,
         on_delete=models.CASCADE,
@@ -350,7 +357,12 @@ class LeaveBalance(models.Model):
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
-        unique_together = ('employee', 'leave_type', 'year')
+        unique_together = ('tenant', 'employee', 'leave_type', 'year')
+
+    def save(self, *args, **kwargs):
+        if not self.tenant_id and self.employee_id:
+            self.tenant_id = self.employee.tenant_id
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return (
@@ -1376,6 +1388,13 @@ class EmployeeTask(models.Model):
     ]
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name='hr_employee_tasks',
+    )
     employee = models.ForeignKey(Employee, on_delete=models.CASCADE, related_name='tasks')
     title = models.CharField(max_length=255)
     description = models.TextField(blank=True)
@@ -1385,6 +1404,11 @@ class EmployeeTask(models.Model):
     assigned_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name='assigned_tasks')
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+
+    def save(self, *args, **kwargs):
+        if not self.tenant_id and self.employee_id:
+            self.tenant_id = self.employee.tenant_id
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return f"{self.title} - {self.employee.full_name}"
@@ -1401,6 +1425,13 @@ class EmployeeQuery(models.Model):
     ]
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name='hr_employee_queries',
+    )
     employee = models.ForeignKey(Employee, on_delete=models.CASCADE, related_name='queries')
     subject = models.CharField(max_length=255)
     message = models.TextField()
@@ -1408,6 +1439,11 @@ class EmployeeQuery(models.Model):
     resolved_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name='resolved_queries')
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+
+    def save(self, *args, **kwargs):
+        if not self.tenant_id and self.employee_id:
+            self.tenant_id = self.employee.tenant_id
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return f"{self.subject} - {self.employee.full_name}"

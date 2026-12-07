@@ -92,7 +92,7 @@ class VendorLegalNotice(models.Model):
     """Tracks statutory legal demand notices sent to delinquent suppliers"""
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     vendor = models.ForeignKey('billing.Vendor', on_delete=models.CASCADE, related_name='legal_notices')
-    notice_number = models.CharField(max_length=100, unique=True)
+    notice_number = models.CharField(max_length=100)
     generated_date = models.DateField(auto_now_add=True)
     period = models.CharField(max_length=50, help_text="e.g. Q1 2026 or Aug-2026")
     
@@ -121,6 +121,12 @@ class VendorLegalNotice(models.Model):
 
     class Meta:
         ordering = ['-created_at']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['created_by', 'notice_number'],
+                name='uniq_vendor_notice_number_per_tenant',
+            )
+        ]
 
     def __str__(self):
         return f"Legal Notice {self.notice_number} - {self.vendor.name}"

@@ -280,6 +280,7 @@ def compute_dynamic_tds(employee, current_month_gross, month, year):
 
     # 2. Tax Regime & Declaration lookup
     declaration = EmployeeTaxDeclaration.objects.filter(
+        tenant=employee.tenant,
         employee=employee,
         financial_year=fy_str,
     ).first()

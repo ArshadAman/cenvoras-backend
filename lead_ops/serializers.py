@@ -1,6 +1,7 @@
 from django.contrib.auth import get_user_model
 from rest_framework import serializers
 
+from cenvoras.serializer_fields import TenantScopedPrimaryKeyRelatedField
 from hr.models import Department, Employee
 from lead_ops.models import (
     CampaignStageTemplate,
@@ -28,14 +29,29 @@ class EmployeeGroupSerializer(serializers.ModelSerializer):
     manager_name = serializers.SerializerMethodField()
     coordinator_name = serializers.CharField(source='coordinator.full_name', read_only=True, default=None)
     members_detail = EmployeeMiniSerializer(source='members', many=True, read_only=True)
-    member_ids = serializers.PrimaryKeyRelatedField(
+    member_ids = TenantScopedPrimaryKeyRelatedField(
         many=True,
         queryset=Employee.objects.all(),
         source='members',
+        tenant_field='tenant',
         required=False,
         write_only=True,
     )
-    manager = serializers.PrimaryKeyRelatedField(queryset=User.objects.all(), required=False)
+    department = TenantScopedPrimaryKeyRelatedField(
+        queryset=Department.objects.all(),
+        tenant_field='tenant',
+    )
+    coordinator = TenantScopedPrimaryKeyRelatedField(
+        queryset=Employee.objects.all(),
+        tenant_field='tenant',
+        required=False,
+        allow_null=True,
+    )
+    manager = TenantScopedPrimaryKeyRelatedField(
+        queryset=User.objects.all(),
+        tenant_field='__user_tenant__',
+        required=False,
+    )
 
     class Meta:
         model = EmployeeGroup
@@ -83,10 +99,7 @@ class EmployeeGroupSerializer(serializers.ModelSerializer):
         return value
 
     def validate_member_ids(self, value):
-        tenant = self._get_tenant()
         for emp in value:
-            if tenant and emp.tenant_id != tenant.id:
-                raise serializers.ValidationError(f"Employee {emp.full_name} does not belong to your tenant.")
             if emp.status != 'active':
                 raise serializers.ValidationError(f"Employee {emp.full_name} is not active.")
             if not emp.user_id:
@@ -112,6 +125,10 @@ class CampaignStageTemplateSerializer(serializers.ModelSerializer):
 
 
 class LeadCampaignSerializer(serializers.ModelSerializer):
+    group = TenantScopedPrimaryKeyRelatedField(
+        queryset=EmployeeGroup.objects.all(),
+        tenant_field='tenant',
+    )
     group_name = serializers.CharField(source='group.name', read_only=True)
     calls_done = serializers.SerializerMethodField()
     total_call_attempts = serializers.SerializerMethodField()
@@ -174,6 +191,22 @@ class LeadStageProgressSerializer(serializers.ModelSerializer):
 
 
 class LeadSerializer(serializers.ModelSerializer):
+    campaign = TenantScopedPrimaryKeyRelatedField(
+        queryset=LeadCampaign.objects.all(),
+        tenant_field='tenant',
+    )
+    assigned_caller = TenantScopedPrimaryKeyRelatedField(
+        queryset=Employee.objects.all(),
+        tenant_field='tenant',
+        required=False,
+        allow_null=True,
+    )
+    assigned_closer = TenantScopedPrimaryKeyRelatedField(
+        queryset=Employee.objects.all(),
+        tenant_field='tenant',
+        required=False,
+        allow_null=True,
+    )
     assigned_caller_name = serializers.CharField(source='assigned_caller.full_name', read_only=True, default=None)
     assigned_closer_name = serializers.CharField(source='assigned_closer.full_name', read_only=True, default=None)
     called_by_name = serializers.CharField(source='called_by.full_name', read_only=True, default=None)
@@ -192,7 +225,7 @@ class LeadSerializer(serializers.ModelSerializer):
             'call_logs', 'stages', 'created_at', 'updated_at',
         ]
         read_only_fields = [
-            'id', 'tenant', 'called_at', 'called_by', 'approved_by', 'approved_at',
+            'id', 'tenant', 'status', 'called_at', 'called_by', 'approved_by', 'approved_at',
             'created_by', 'updated_by', 'created_at', 'updated_at',
         ]
 

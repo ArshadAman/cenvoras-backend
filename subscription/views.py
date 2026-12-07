@@ -888,6 +888,11 @@ def create_plan_payment_order(request):
 @permission_classes([IsAuthenticated])
 def confirm_plan_payment(request):
 	tenant = getattr(request.user, 'active_tenant', request.user)
+	if request.user.id != tenant.id or getattr(request.user, 'role', None) != 'admin':
+		return Response(
+			{'success': False, 'error': 'Only the root tenant admin can confirm plan payments.'},
+			status=status.HTTP_403_FORBIDDEN,
+		)
 	order_id = str(request.data.get('order_id', '')).strip()
 
 	if not order_id:
@@ -966,28 +971,50 @@ def confirm_plan_payment(request):
 			}
 		})
 
+	paid_amount_raw = success_payment.get('payment_amount')
+	paid_currency = str(success_payment.get('payment_currency') or '').strip().upper()
+	if paid_amount_raw is not None:
+		try:
+			from decimal import Decimal
+			if Decimal(str(paid_amount_raw)) != Decimal(str(payment.amount)):
+				return Response(
+					{'success': False, 'error': 'Payment amount mismatch.'},
+					status=status.HTTP_400_BAD_REQUEST,
+				)
+		except Exception:
+			return Response(
+				{'success': False, 'error': 'Invalid payment amount.'},
+				status=status.HTTP_400_BAD_REQUEST,
+			)
+	if paid_currency and paid_currency != str(payment.currency or 'INR').upper():
+		return Response(
+			{'success': False, 'error': 'Payment currency mismatch.'},
+			status=status.HTTP_400_BAD_REQUEST,
+		)
+
 	now = timezone.now()
-	payment.status = SubscriptionPaymentStatus.SUCCESS
-	payment.cf_payment_id = success_payment.get('cf_payment_id')
-	payment.paid_at = now
-	payment.raw_response = {'attempts': payments_data, 'successful_attempt': success_payment}
-	payment.save(update_fields=['status', 'cf_payment_id', 'paid_at', 'raw_response', 'updated_at'])
-
 	cycle_delta = timedelta(days=_days_for_cycle(payment.billing_cycle))
+	with transaction.atomic():
+		payment = SubscriptionPayment.objects.select_for_update().select_related('plan').get(pk=payment.pk)
+		payment.status = SubscriptionPaymentStatus.SUCCESS
+		payment.cf_payment_id = success_payment.get('cf_payment_id')
+		payment.paid_at = now
+		payment.raw_response = {'attempts': payments_data, 'successful_attempt': success_payment}
+		payment.save(update_fields=['status', 'cf_payment_id', 'paid_at', 'raw_response', 'updated_at'])
 
-	subscription, _created = TenantSubscription.objects.get_or_create(
-		tenant=tenant,
-		defaults={
-			'plan': payment.plan,
-			'billing_cycle': _normalize_cycle(payment.billing_cycle),
-			'status': SubscriptionStatus.ACTIVE,
-			'current_period_start': now,
-			'current_period_end': now + cycle_delta,
-			'cancel_at_period_end': False,
-			'pending_plan': None,
-			'pending_plan_starts_at': None,
-		},
-	)
+		subscription = TenantSubscription.objects.select_for_update().filter(tenant=tenant).first()
+		if subscription is None:
+			subscription = TenantSubscription.objects.create(
+				tenant=tenant,
+				plan=payment.plan,
+				billing_cycle=_normalize_cycle(payment.billing_cycle),
+				status=SubscriptionStatus.ACTIVE,
+				current_period_start=now,
+				current_period_end=now + cycle_delta,
+				cancel_at_period_end=False,
+				pending_plan=None,
+				pending_plan_starts_at=None,
+			)
 
 	queued = False
 	queued_starts_at = None
@@ -1076,6 +1103,11 @@ def confirm_plan_payment(request):
 @permission_classes([IsAuthenticated])
 def latest_payment_status(request):
 	tenant = getattr(request.user, 'active_tenant', request.user)
+	if request.user.id != tenant.id or getattr(request.user, 'role', None) != 'admin':
+		return Response(
+			{'success': False, 'error': 'Only the root tenant admin can view payment status.'},
+			status=status.HTTP_403_FORBIDDEN,
+		)
 	payment = SubscriptionPayment.objects.filter(tenant=tenant).select_related('plan').order_by('-created_at').first()
 
 	if not payment:
@@ -1199,6 +1231,10 @@ def cashfree_webhook(request):
 	if require_signature and not signature:
 		logger.error(f"Webhook {event_id} missing signature header")
 		return _ack_ignored('missing_signature', event_id=event_id)
+
+	if require_signature and not timestamp:
+		logger.error(f"Webhook {event_id} missing timestamp header")
+		return _ack_ignored('missing_timestamp', event_id=event_id)
 
 	max_skew_ms = int(getattr(settings, 'CASHFREE_WEBHOOK_MAX_SKEW_MS', 10 * 60 * 1000))
 	if require_signature and timestamp:

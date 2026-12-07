@@ -26,9 +26,14 @@ from django.conf import settings
 from hr.models import Employee
 from integration.tasks import send_async_email_notification
 
-def send_via_integration(email, subject, message, html_body=None, employee=None):
+def send_via_integration(email, subject, message, html_body=None, employee=None, tenant_id=None):
     try:
-        emp = employee or Employee.objects.filter(personal_email=email).first()
+        emp = employee
+        if not emp and email:
+            qs = Employee.objects.filter(personal_email__iexact=email)
+            if tenant_id:
+                qs = qs.filter(tenant_id=tenant_id)
+            emp = qs.first()
         if emp:
             send_async_email_notification.delay(
                 str(emp.tenant_id),
@@ -45,11 +50,17 @@ def send_via_integration(email, subject, message, html_body=None, employee=None)
         print(f"Error dispatching email: {e}")
 
 @shared_task
-def send_employee_account_creation_email(employee_email, name, password, business_name):
+def send_employee_account_creation_email(employee_email, name, password, business_name, tenant_id=None, employee_id=None):
     # Retrieve designation
     emp = None
     try:
-        emp = Employee.objects.select_related('designation').filter(personal_email=employee_email).first()
+        if employee_id:
+            emp = Employee.objects.select_related('designation').filter(id=employee_id).first()
+        elif employee_email:
+            qs = Employee.objects.select_related('designation').filter(personal_email__iexact=employee_email)
+            if tenant_id:
+                qs = qs.filter(tenant_id=tenant_id)
+            emp = qs.first()
         designation = emp.designation.name if (emp and emp.designation) else "Team Member"
     except Exception:
         designation = "Team Member"
@@ -203,7 +214,7 @@ def send_employee_account_creation_email(employee_email, name, password, busines
     </html>
     """
 
-    send_via_integration(employee_email, subject, message, html_body=html_body)
+    send_via_integration(employee_email, subject, message, html_body=html_body, employee=emp, tenant_id=tenant_id)
 
 def get_beautiful_html_template(name, header_title, body_text, cta_url=None, cta_label=None, footer_text=None):
     cta_section = ""

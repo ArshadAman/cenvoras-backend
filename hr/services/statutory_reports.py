@@ -372,7 +372,7 @@ def generate_form_16(tenant, financial_year_str, employee_id=None):
         chapter_via = Decimal('0.00')
         if regime == 'old':
             from hr.models import EmployeeTaxDeclaration
-            decl = EmployeeTaxDeclaration.objects.filter(employee=emp, financial_year__startswith=str(start_year)).first()
+            decl = EmployeeTaxDeclaration.objects.filter(tenant=emp.tenant, employee=emp, financial_year__startswith=str(start_year)).first()
             if decl:
                 sec_80c = min(decl.sec_80c_total or Decimal('0.00'), Decimal('150000.00'))
                 sec_80d = min(decl.sec_80d_health_insurance or Decimal('0.00'), Decimal('75000.00'))

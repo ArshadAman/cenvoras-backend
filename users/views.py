@@ -1,6 +1,6 @@
 from django.shortcuts import render
 from rest_framework.decorators import api_view, permission_classes, throttle_classes
-from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.permissions import AllowAny, BasePermission, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework import status
 from rest_framework.throttling import AnonRateThrottle
@@ -208,10 +208,13 @@ def quick_signup_view(request):
     try:
         with transaction.atomic():
             User = get_user_model()
-            if User.objects.filter(email=email).exists() or User.objects.filter(phone=pending.get('phone')).exists():
+            phone = str(pending.get('phone') or '').strip()
+            if User.objects.filter(email__iexact=email, parent__isnull=True).exists() or (
+                phone and User.objects.filter(phone=phone, parent__isnull=True).exists()
+            ):
                 return Response({
                     'success': False,
-                    'error': 'A user with this email or phone already exists.'
+                    'error': 'Unable to register with these details. Please sign in or reset your password.'
                 }, status=status.HTTP_400_BAD_REQUEST)
 
             trial_end = timezone.now() + timedelta(days=14)
@@ -260,12 +263,17 @@ class CustomTokenObtainPairView(TokenObtainPairView):
 
     def post(self, request, *args, **kwargs):
         response = super().post(request, *args, **kwargs)
-        if response.status_code == 200:
+        if response.status_code == 200 and isinstance(response.data, dict) and 'access' in response.data:
             from audit_log.models import AuditLog
             from django.contrib.auth import get_user_model
+            from django.db.models import Q
             User = get_user_model()
-            email = request.data.get('email')
-            user = User.objects.filter(email=email).first()
+            identifier = (request.data.get('username') or request.data.get('email') or '').strip()
+            tenant_id = (request.data.get('tenant_id') or '').strip()
+            qs = User.objects.filter(Q(username=identifier) | Q(email__iexact=identifier), is_active=True)
+            if tenant_id:
+                qs = qs.filter(Q(id=tenant_id, parent__isnull=True) | Q(parent_id=tenant_id))
+            user = qs.first()
             if user:
                 from audit_log.signals import get_client_ip
                 AuditLog.objects.create(
@@ -395,10 +403,15 @@ def view_profile(request):
     
     serializer = UserProfileSerializer(user)
     tenant_serializer = UserProfileSerializer(tenant)
+    billing_profile_data = (
+        {'business_name': tenant.business_name}
+        if user.role == 'employee'
+        else tenant_serializer.data
+    )
     return Response({
         'success': True,
         'profile': serializer.data,
-        'billing_profile': tenant_serializer.data,
+        'billing_profile': billing_profile_data,
         'setup_progress': {
             'signup_completed': True,
             'profile_completed': tenant.profile_completed,
@@ -474,6 +487,22 @@ def update_profile(request):
     - Password confirmation matching
     """
     user = request.user
+    company_fields = {
+        'business_name', 'business_address', 'gstin', 'pan_number', 'gem_id',
+        'dl_number', 'trn', 'country', 'currency', 'state', 'city',
+        'bank_name', 'bank_account_number', 'bank_ifsc_code', 'bank_branch',
+        'bank_upi_id', 'bank_qr_code', 'bank_accounts', 'gst_status',
+        'business_type', 'invoice_prefix', 'quotation_prefix',
+        'delivery_challan_prefix', 'sales_order_prefix', 'auto_round_off',
+        'is_vat_registered',
+    }
+    if (user.role != 'admin' or user.parent_id is not None) and any(
+        field in request.data for field in company_fields
+    ):
+        return Response(
+            {'success': False, 'error': 'Only the root tenant admin can update company profile details.'},
+            status=status.HTTP_403_FORBIDDEN,
+        )
     
     # Track what fields are being changed
     original_data = {
@@ -594,6 +623,11 @@ def profile_setup_view(request):
     - Phone update if needed
     """
     user = request.user
+    if user.role != 'admin' or user.parent_id is not None:
+        return Response(
+            {'success': False, 'error': 'Only the root tenant admin can complete company profile setup.'},
+            status=status.HTTP_403_FORBIDDEN,
+        )
     serializer = ProfileSetupSerializer(user, data=request.data, partial=(request.method == 'PATCH'))
     
     if serializer.is_valid():
@@ -687,8 +721,8 @@ def password_reset_request_view(request):
         timeout=FORGOT_OTP_TTL_SECONDS,
     )
 
-    try:
-        user = User.objects.get(email=email)
+    user = User.objects.filter(email__iexact=email, is_active=True).first()
+    if user:
         _send_otp_email(
             email,
             otp,
@@ -696,11 +730,7 @@ def password_reset_request_view(request):
             intro='Use the OTP below to reset your Cenvora account password.',
             user_id=str(user.id),
         )
-        
-        return Response({'message': 'Password reset OTP sent.'})
-    except User.DoesNotExist:
-        # Do not reveal if email exists for security
-        return Response({'message': 'Password reset OTP sent.'})
+    return Response({'message': 'Password reset OTP sent.'})
 
 
 @api_view(['POST'])
@@ -731,14 +761,29 @@ def password_reset_otp_confirm_view(request):
         return Response({'error': 'Invalid OTP.'}, status=status.HTTP_400_BAD_REQUEST)
 
     User = get_user_model()
-    try:
-        user = User.objects.get(email=email)
-        user.set_password(password)
-        user.save(update_fields=['password'])
-        cache.delete(_forgot_otp_key(email))
-        return Response({'message': 'Password has been reset.'})
-    except User.DoesNotExist:
+    from django.contrib.auth.password_validation import validate_password
+    from django.core.exceptions import ValidationError as DjangoValidationError
+    from django.db.models import Q
+
+    tenant_id = (request.data.get('tenant_id') or '').strip()
+    qs = User.objects.filter(email__iexact=email, is_active=True)
+    if tenant_id:
+        qs = qs.filter(Q(id=tenant_id, parent__isnull=True) | Q(parent_id=tenant_id))
+
+    users_to_update = list(qs)
+    if not users_to_update:
         return Response({'error': 'Invalid request.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        validate_password(password, user=users_to_update[0])
+    except DjangoValidationError as exc:
+        return Response({'error': list(exc.messages)}, status=status.HTTP_400_BAD_REQUEST)
+
+    for u in users_to_update:
+        u.set_password(password)
+        u.save(update_fields=['password'])
+    cache.delete(_forgot_otp_key(email))
+    return Response({'message': 'Password has been reset.'})
 
 @swagger_auto_schema(
     method='post',
@@ -826,13 +871,26 @@ def change_password_view(request):
 from rest_framework import viewsets
 from .serializers import TeamMemberSerializer
 
+class _IsRootTenantAdmin(BasePermission):
+    message = "Only the root tenant admin can manage team members."
+
+    def has_permission(self, request, view):
+        user = getattr(request, 'user', None)
+        return bool(
+            user
+            and user.is_authenticated
+            and getattr(user, 'role', None) == 'admin'
+            and getattr(user, 'parent_id', None) is None
+        )
+
+
 class TeamViewSet(viewsets.ModelViewSet):
     """
     ViewSet for Admins to view, create, and modify their Team Managers.
     Enforces subscription limits: Free=0, Mid=2, Pro=5.
     """
     serializer_class = TeamMemberSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, _IsRootTenantAdmin]
     
     def get_queryset(self):
         User = get_user_model()
@@ -841,21 +899,21 @@ class TeamViewSet(viewsets.ModelViewSet):
         user = self.request.user
         tenant = user.active_tenant
         
-        # Users can only see team members belonging to their tenant
-        # Managers shouldn't be able to edit other managers, but Admins can.
-        if user.role != 'admin':
-            return User.objects.none() # Or filter(id=user.id) if they should see themselves
+        if user.role != 'admin' or user.parent_id is not None:
+            return User.objects.none()
             
         return User.objects.filter(parent=tenant).exclude(id=tenant.id).order_by('-date_joined')
-        
-    def perform_create(self, serializer):
-        User = get_user_model()
-        tenant = self.request.user.active_tenant
 
-        target_role = (serializer.validated_data.get('role') or 'employee').lower()
+    def _enforce_team_limit(self, tenant, target_role, exclude_user_id=None):
+        if target_role == 'admin':
+            from rest_framework.exceptions import PermissionDenied
+            raise PermissionDenied("Cannot assign admin role to team members.")
         if target_role != 'employee':
             max_members = get_effective_limit(tenant, 'max_team_members', 0)
-            current_members = get_user_model().objects.filter(parent=tenant).exclude(id=tenant.id).exclude(role__iexact='employee').exclude(employee_profile__isnull=False).count()
+            qs = get_user_model().objects.filter(parent=tenant).exclude(id=tenant.id).exclude(role__iexact='employee').exclude(employee_profile__isnull=False)
+            if exclude_user_id:
+                qs = qs.exclude(id=exclude_user_id)
+            current_members = qs.count()
             reason = get_limit_exceeded_reason(tenant, 'team')
             if reason:
                 from rest_framework.exceptions import PermissionDenied
@@ -863,7 +921,19 @@ class TeamViewSet(viewsets.ModelViewSet):
             if max_members >= 0 and current_members >= max_members:
                 from rest_framework.exceptions import PermissionDenied
                 raise PermissionDenied(f"Your current plan limits you to {max_members} staff members. Upgrade for more.")
-            
+        
+    def perform_create(self, serializer):
+        tenant = self.request.user.active_tenant
+        target_role = (serializer.validated_data.get('role') or 'employee').lower()
+        self._enforce_team_limit(tenant, target_role)
+        serializer.save()
+
+    def perform_update(self, serializer):
+        tenant = self.request.user.active_tenant
+        instance = serializer.instance
+        target_role = (serializer.validated_data.get('role') or instance.role or 'employee').lower()
+        if target_role != (instance.role or '').lower():
+            self._enforce_team_limit(tenant, target_role, exclude_user_id=instance.id)
         serializer.save()
 
 
@@ -926,19 +996,23 @@ def google_login_view(request):
             
         token_info = response.json()
         
-        # Verify the client ID matches
+        # Verify the client ID and email verification
         client_id = getattr(settings, 'GOOGLE_CLIENT_ID', None)
+        if not client_id and not settings.DEBUG:
+            return Response({'success': False, 'error': 'Google login is not configured.'}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
         aud = token_info.get('aud')
         if client_id and aud != client_id:
             if not settings.DEBUG:
                 return Response({'success': False, 'error': 'Token audience mismatch'}, status=status.HTTP_400_BAD_REQUEST)
+        if token_info.get('email_verified') not in (True, 'true', 'True'):
+            return Response({'success': False, 'error': 'Google email is not verified.'}, status=status.HTTP_400_BAD_REQUEST)
                 
         email = _normalize_email(token_info.get('email'))
         if not email:
             return Response({'success': False, 'error': 'Email not provided by Google account'}, status=status.HTTP_400_BAD_REQUEST)
             
         User = get_user_model()
-        user = User.objects.filter(email=email).first()
+        user = User.objects.filter(email__iexact=email, parent__isnull=True).first()
         is_new_user = False
         
         if user:
@@ -1007,8 +1081,8 @@ def google_login_view(request):
         
     except requests.RequestException:
         return Response({'success': False, 'error': 'Failed to communicate with Google authentication server'}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
-    except Exception as e:
-        return Response({'success': False, 'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+    except Exception:
+        return Response({'success': False, 'error': 'Google authentication failed.'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
 

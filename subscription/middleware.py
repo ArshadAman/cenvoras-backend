@@ -77,6 +77,15 @@ class SubscriptionAccessMiddleware:
 
         user = getattr(request, 'user', None)
         if not user or not user.is_authenticated:
+            try:
+                from rest_framework_simplejwt.authentication import JWTAuthentication
+                auth_result = JWTAuthentication().authenticate(request)
+                if auth_result:
+                    user = auth_result[0]
+                    request.user = user
+            except Exception:
+                pass
+        if not user or not user.is_authenticated:
             return self.get_response(request)
 
         if getattr(user, 'is_superuser', False):

@@ -99,6 +99,7 @@ def get_attendance_breakdown(employee, month, year, total_working_days, hrms_set
 
     records = {
         r.date: r for r in AttendanceRecord.objects.filter(
+            tenant=employee.tenant,
             employee=employee,
             date__range=(start_date, end_date)
         )
@@ -195,6 +196,7 @@ def compute_overtime(employee, month, year):
     end_date = datetime.date(year, month, calendar.monthrange(year, month)[1])
 
     overtimes = OvertimeRecord.objects.filter(
+        tenant=employee.tenant,
         employee=employee,
         date__range=(start_date, end_date),
         status='approved'
@@ -513,6 +515,7 @@ def compute_gross(employee, month, year):
     end_date = datetime.date(year, month, calendar.monthrange(year, month)[1])
 
     assignment = EmployeeSalaryAssignment.objects.filter(
+        tenant=employee.tenant,
         employee=employee,
         effective_from__lte=end_date
     ).order_by(*LATEST_ASSIGNMENT_ORDER).first()
@@ -583,6 +586,7 @@ def compute_advances_and_loans(employee, gross_available, allow_negative=False):
     Returns: advance_deduction, loan_deduction, recovery_details list
     """
     active_loans = EmployeeAdvanceLoan.objects.filter(
+        tenant=employee.tenant,
         employee=employee,
         status='active',
         outstanding_balance__gt=0
@@ -648,6 +652,7 @@ def compute_payslip_for_employee(employee, payroll_run):
 
     # Allowances and Bonuses for this month/year (or recurring)
     allowances_bonuses = EmployeeAllowanceBonus.objects.filter(
+        tenant=employee.tenant,
         employee=employee,
         status='approved'
     ).filter(

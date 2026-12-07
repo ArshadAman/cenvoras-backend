@@ -2,6 +2,7 @@
 from decimal import Decimal
 from django.utils import timezone
 from rest_framework import serializers
+from cenvoras.serializer_fields import TenantScopedSerializerMixin
 
 from .models import LATEST_ASSIGNMENT_ORDER
 from .models import (
@@ -82,7 +83,9 @@ class EmployeeSlimSerializer(serializers.ModelSerializer):
         ]
 
 
-class EmployeeSerializer(serializers.ModelSerializer):
+class EmployeeSerializer(TenantScopedSerializerMixin, serializers.ModelSerializer):
+    default_tenant_field = 'tenant'
+    tenant_field_map = {'branch': 'created_by', 'user': None}
     department_name = serializers.CharField(source='department.name', read_only=True)
     designation_name = serializers.CharField(source='designation.name', read_only=True)
     branch_name = serializers.CharField(source='branch.name', read_only=True, default='')
@@ -233,14 +236,17 @@ class EmployeeSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError("An employee with this personal email already exists in your organization.")
 
         from django.contrib.auth import get_user_model
+        from django.db.models import Q
         User = get_user_model()
-        user_qs = User.objects.filter(email__iexact=v)
-        if self.instance and self.instance.user_id:
-            user_qs = user_qs.exclude(pk=self.instance.user_id)
         if tenant:
-            user_qs = user_qs.exclude(parent=tenant, pk=getattr(self.instance, 'user_id', None))
-        if user_qs.exists():
-            raise serializers.ValidationError("A user account with this email address already exists.")
+            user_qs = User.objects.filter(
+                Q(id=tenant.id) | Q(parent=tenant),
+                email__iexact=v,
+            )
+            if self.instance and self.instance.user_id:
+                user_qs = user_qs.exclude(pk=self.instance.user_id)
+            if user_qs.exists():
+                raise serializers.ValidationError("A user account with this email address already exists in your organization.")
 
         return v
 
@@ -595,6 +601,8 @@ class EmployeeSerializer(serializers.ModelSerializer):
 
     def validate_user(self, value):
         if value:
+            if getattr(value, 'parent_id', None) is None or getattr(value, 'role', None) in ('admin', 'hr'):
+                raise serializers.ValidationError("Cannot link an Employee record to an Admin, HR, or root tenant owner account.")
             request = self.context.get('request')
             if request and hasattr(request, 'user'):
                 tenant = getattr(request.user, 'active_tenant', request.user)
@@ -946,7 +954,8 @@ class EmployeeSerializer(serializers.ModelSerializer):
         )
 
 
-class EmployeeTaxDeclarationSerializer(serializers.ModelSerializer):
+class EmployeeTaxDeclarationSerializer(TenantScopedSerializerMixin, serializers.ModelSerializer):
+    default_tenant_field = 'tenant'
     employee_name = serializers.CharField(source='employee.full_name', read_only=True)
     employee_code = serializers.CharField(source='employee.employee_code', read_only=True)
 
@@ -968,7 +977,8 @@ class EmployeeSalaryHistorySerializer(serializers.ModelSerializer):
         read_only_fields = ['id', 'created_at']
 
 
-class AttendanceRecordSerializer(serializers.ModelSerializer):
+class AttendanceRecordSerializer(TenantScopedSerializerMixin, serializers.ModelSerializer):
+    default_tenant_field = 'tenant'
     employee_name = serializers.CharField(source='employee.full_name', read_only=True)
     employee_code = serializers.CharField(source='employee.employee_code', read_only=True)
 
@@ -1013,7 +1023,8 @@ class LeaveTypeSerializer(serializers.ModelSerializer):
         return value
 
 
-class LeaveBalanceSerializer(serializers.ModelSerializer):
+class LeaveBalanceSerializer(TenantScopedSerializerMixin, serializers.ModelSerializer):
+    default_tenant_field = 'tenant'
     employee_name = serializers.CharField(source='employee.full_name', read_only=True)
     leave_type_name = serializers.CharField(source='leave_type.name', read_only=True)
     allocated = serializers.SerializerMethodField()
@@ -1051,7 +1062,8 @@ class LeaveBalanceSerializer(serializers.ModelSerializer):
         return int(val) if val.is_integer() else val
 
 
-class LeaveApplicationSerializer(serializers.ModelSerializer):
+class LeaveApplicationSerializer(TenantScopedSerializerMixin, serializers.ModelSerializer):
+    default_tenant_field = 'tenant'
     employee_name = serializers.CharField(source='employee.full_name', read_only=True)
     leave_type_name = serializers.CharField(source='leave_type.name', read_only=True)
 
@@ -1189,7 +1201,8 @@ class SalaryStructureSerializer(serializers.ModelSerializer):
         return instance
 
 
-class EmployeeSalaryAssignmentSerializer(serializers.ModelSerializer):
+class EmployeeSalaryAssignmentSerializer(TenantScopedSerializerMixin, serializers.ModelSerializer):
+    default_tenant_field = 'tenant'
     employee_name = serializers.CharField(source='employee.full_name', read_only=True)
     employee_code = serializers.CharField(source='employee.employee_code', read_only=True)
     salary_structure_name = serializers.CharField(source='salary_structure.name', read_only=True)
@@ -1288,7 +1301,8 @@ class EmployeeSalaryAssignmentSerializer(serializers.ModelSerializer):
         assignment.save(update_fields=['computed_components'])
 
 
-class OvertimeRecordSerializer(serializers.ModelSerializer):
+class OvertimeRecordSerializer(TenantScopedSerializerMixin, serializers.ModelSerializer):
+    default_tenant_field = 'tenant'
     employee_name = serializers.CharField(source='employee.full_name', read_only=True)
     employee_code = serializers.CharField(source='employee.employee_code', read_only=True)
     approved_by_name = serializers.CharField(source='approved_by.username', read_only=True, default='')
@@ -1299,7 +1313,8 @@ class OvertimeRecordSerializer(serializers.ModelSerializer):
         read_only_fields = ['id', 'amount', 'created_at', 'updated_at', 'approved_by']
 
 
-class EmployeeAdvanceLoanSerializer(serializers.ModelSerializer):
+class EmployeeAdvanceLoanSerializer(TenantScopedSerializerMixin, serializers.ModelSerializer):
+    default_tenant_field = 'tenant'
     employee_name = serializers.CharField(source='employee.full_name', read_only=True)
     employee_code = serializers.CharField(source='employee.employee_code', read_only=True)
     disbursed_by_name = serializers.CharField(source='disbursed_by.username', read_only=True, default='')
@@ -1541,7 +1556,8 @@ class PayslipSerializer(serializers.ModelSerializer):
         return '0.00'
 
 
-class HRDocumentSerializer(serializers.ModelSerializer):
+class HRDocumentSerializer(TenantScopedSerializerMixin, serializers.ModelSerializer):
+    default_tenant_field = 'tenant'
     employee_name = serializers.CharField(source='employee.full_name', read_only=True)
     employee_code = serializers.CharField(source='employee.employee_code', read_only=True, default='')
     uploaded_by_name = serializers.CharField(source='uploaded_by.username', read_only=True, default='')
@@ -1610,7 +1626,8 @@ class HRMSSettingsSerializer(serializers.ModelSerializer):
         return mapping.get(value, value)
 
 
-class EmployeeTaskSerializer(serializers.ModelSerializer):
+class EmployeeTaskSerializer(TenantScopedSerializerMixin, serializers.ModelSerializer):
+    default_tenant_field = 'tenant'
     employee_name = serializers.CharField(source='employee.full_name', read_only=True)
     assigned_by_name = serializers.CharField(source='assigned_by.username', read_only=True)
 
@@ -1620,7 +1637,8 @@ class EmployeeTaskSerializer(serializers.ModelSerializer):
         read_only_fields = ['id', 'created_at', 'updated_at', 'assigned_by']
 
 
-class EmployeeQuerySerializer(serializers.ModelSerializer):
+class EmployeeQuerySerializer(TenantScopedSerializerMixin, serializers.ModelSerializer):
+    default_tenant_field = 'tenant'
     employee_name = serializers.CharField(source='employee.full_name', read_only=True)
     resolved_by_name = serializers.CharField(source='resolved_by.username', read_only=True)
 
@@ -1630,7 +1648,8 @@ class EmployeeQuerySerializer(serializers.ModelSerializer):
         read_only_fields = ['id', 'created_at', 'updated_at', 'resolved_by']
 
 
-class EmployeeNotificationSerializer(serializers.ModelSerializer):
+class EmployeeNotificationSerializer(TenantScopedSerializerMixin, serializers.ModelSerializer):
+    default_tenant_field = 'tenant'
     employee_name = serializers.CharField(source='employee.full_name', read_only=True)
     created_by_name = serializers.CharField(source='created_by.username', read_only=True)
 
@@ -1640,7 +1659,8 @@ class EmployeeNotificationSerializer(serializers.ModelSerializer):
         read_only_fields = ['id', 'created_at', 'created_by', 'tenant']
 
 
-class EmployeeAllowanceBonusSerializer(serializers.ModelSerializer):
+class EmployeeAllowanceBonusSerializer(TenantScopedSerializerMixin, serializers.ModelSerializer):
+    default_tenant_field = 'tenant'
     employee_name = serializers.CharField(source='employee.full_name', read_only=True)
     employee_code = serializers.CharField(source='employee.employee_code', read_only=True)
     record_type_display = serializers.CharField(source='get_record_type_display', read_only=True)

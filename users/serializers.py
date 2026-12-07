@@ -24,17 +24,21 @@ class QuickSignupSerializer(serializers.ModelSerializer):
     def validate(self, attrs):
         if attrs['password'] != attrs['confirm_password']:
             raise serializers.ValidationError("Passwords don't match")
+        email = attrs.get('email', '').strip().lower()
+        phone = attrs.get('phone', '').strip()
+        if User.objects.filter(email__iexact=email, parent__isnull=True).exists() or (
+            phone and User.objects.filter(phone=phone, parent__isnull=True).exists()
+        ):
+            raise serializers.ValidationError(
+                "Unable to register with these details. Please sign in or reset your password."
+            )
         return attrs
     
     def validate_email(self, value):
-        if User.objects.filter(email=value).exists():
-            raise serializers.ValidationError("Email already registered")
-        return value
+        return (value or '').strip().lower()
     
     def validate_phone(self, value):
-        if User.objects.filter(phone=value).exists():
-            raise serializers.ValidationError("Phone number already registered")
-        return value
+        return (value or '').strip()
 
     def validate_gstin(self, value):
         from billing.gst_utils import validate_gstin_format, GSTIN_INVALID_MSG
@@ -212,7 +216,7 @@ class UserProfileSerializer(serializers.ModelSerializer):
         return obj.is_trial_active
 
     def get_profile_completed(self, obj):
-        return obj.profile_completed
+        return obj.active_tenant.profile_completed
 
     def get_can_generate_gst_invoice(self, obj):
         return obj.can_generate_gst_invoice
@@ -400,9 +404,31 @@ class ProfileUpdateSerializer(serializers.ModelSerializer):
                     'current_password': 'Current password is incorrect.'
                 })
         
-        # Email change validation
+        # Bank detail change validation — requires current_password
+        bank_fields = (
+            'bank_name', 'bank_account_number', 'bank_ifsc_code',
+            'bank_upi_id', 'bank_qr_code', 'bank_accounts',
+        )
+        bank_changed = any(
+            field in attrs and attrs[field] != getattr(user, field, None)
+            for field in bank_fields
+        )
+        if bank_changed:
+            if not current_password:
+                raise serializers.ValidationError({
+                    'current_password': 'Current password is required to update bank details.'
+                })
+            if not user.check_password(current_password):
+                raise serializers.ValidationError({
+                    'current_password': 'Current password is incorrect.'
+                })
+
+        # Email change validation (scoped to active_tenant for sub-users; root owners unique among root owners)
         email = attrs.get('email')
-        if email and email != user.email:
+        if email:
+            email = email.strip().lower()
+            attrs['email'] = email
+        if email and email != (user.email or '').lower():
             if not current_password:
                 raise serializers.ValidationError({
                     'current_password': 'Current password is required to change email.'
@@ -411,15 +437,34 @@ class ProfileUpdateSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({
                     'current_password': 'Current password is incorrect.'
                 })
-            if User.objects.filter(email=email).exclude(id=user.id).exists():
+            from django.db.models import Q
+            tenant = user.active_tenant
+            if user.parent_id:
+                email_qs = User.objects.filter(Q(id=tenant.id) | Q(parent=tenant), email__iexact=email)
+            else:
+                email_qs = User.objects.filter(
+                    Q(parent__isnull=True) | Q(parent=tenant), email__iexact=email
+                )
+            if email_qs.exclude(id=user.id).exists():
                 raise serializers.ValidationError({
                     'email': 'A user with this email already exists.'
                 })
         
-        # Phone validation
+        # Phone validation (scoped to active_tenant for sub-users; root owners unique among root owners)
         phone = attrs.get('phone')
-        if phone and phone != user.phone:
-            if User.objects.filter(phone=phone).exclude(id=user.id).exists():
+        if phone is not None:
+            phone = str(phone).strip()
+            attrs['phone'] = phone
+        if phone and phone != (user.phone or ''):
+            from django.db.models import Q
+            tenant = user.active_tenant
+            if user.parent_id:
+                phone_qs = User.objects.filter(Q(id=tenant.id) | Q(parent=tenant), phone=phone)
+            else:
+                phone_qs = User.objects.filter(
+                    Q(parent__isnull=True) | Q(parent=tenant), phone=phone
+                )
+            if phone_qs.exclude(id=user.id).exists():
                 raise serializers.ValidationError({
                     'phone': 'A user with this phone number already exists.'
                 })
@@ -501,12 +546,50 @@ class ProfileUpdateSerializer(serializers.ModelSerializer):
 
 
 class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
+    tenant_id = serializers.CharField(required=False, allow_blank=True, write_only=True)
+
     def validate(self, attrs):
-        identifier = (attrs.get(self.username_field) or '').strip()
-        if identifier and not User.objects.filter(username=identifier).exists():
-            user = User.objects.filter(email__iexact=identifier).first()
-            if user:
-                attrs[self.username_field] = user.username
+        from django.db.models import Q
+        from rest_framework.exceptions import AuthenticationFailed
+
+        tenant_id = (attrs.pop('tenant_id', None) or self.initial_data.get('tenant_id') or '').strip()
+        identifier = (attrs.get(self.username_field) or self.initial_data.get('email') or '').strip()
+        password = attrs.get('password') or ''
+
+        if identifier:
+            # First check exact username match if no tenant_id filter is needed
+            if not tenant_id:
+                exact_user = User.objects.filter(username=identifier, is_active=True).first()
+                if exact_user and exact_user.check_password(password):
+                    attrs[self.username_field] = exact_user.username
+                    return super().validate(attrs)
+
+            qs = User.objects.filter(email__iexact=identifier, is_active=True).select_related('parent')
+            if tenant_id:
+                qs = qs.filter(Q(id=tenant_id, parent__isnull=True) | Q(parent_id=tenant_id))
+
+            matches = [u for u in qs if u.check_password(password)]
+            if not matches:
+                raise AuthenticationFailed(
+                    self.error_messages['no_active_account'],
+                    'no_active_account',
+                )
+            if len(matches) == 1:
+                attrs[self.username_field] = matches[0].username
+                return super().validate(attrs)
+
+            return {
+                'requires_workspace_selection': True,
+                'workspaces': [
+                    {
+                        'tenant_id': str(u.active_tenant.id),
+                        'business_name': u.active_tenant.business_name or u.active_tenant.username,
+                        'role': u.role,
+                    }
+                    for u in matches
+                ],
+            }
+
         return super().validate(attrs)
 
     @classmethod
@@ -556,11 +639,23 @@ class TeamMemberSerializer(serializers.ModelSerializer):
         return data
         
     def validate_email(self, value):
-        qs = User.objects.filter(email=value)
+        from django.db.models import Q
+        v = (value or '').strip().lower()
+        request = self.context.get('request')
+        tenant = getattr(request.user, 'active_tenant', request.user) if request and getattr(request, 'user', None) else None
+        if tenant is not None:
+            qs = User.objects.filter(Q(id=tenant.id) | Q(parent=tenant), email__iexact=v)
+        else:
+            qs = User.objects.filter(email__iexact=v)
         if self.instance:
             qs = qs.exclude(id=self.instance.id)
         if qs.exists():
-            raise serializers.ValidationError("An account with this email already exists.")
+            raise serializers.ValidationError("An account with this email already exists in your workspace.")
+        return v
+
+    def validate_role(self, value):
+        if (value or '').strip().lower() == 'admin':
+            raise serializers.ValidationError("Cannot assign admin role to team members.")
         return value
 
     def _write_team_audit(self, action, member, changes=None):
@@ -591,19 +686,22 @@ class TeamMemberSerializer(serializers.ModelSerializer):
     def create(self, validated_data):
         admin_user = self.context['request'].user
         
-        # Enforce that the creator is an Admin
-        if admin_user.role != 'admin':
-            raise serializers.ValidationError("Only Admins can spawn team members.")
+        # Enforce that the creator is an Admin (root tenant owner)
+        if admin_user.role != 'admin' or admin_user.parent_id is not None:
+            raise serializers.ValidationError("Only root Admins can spawn team members.")
             
         if not validated_data.get('role') or 'role' not in self.initial_data:
             validated_data['role'] = self.DEFAULT_TEAM_ROLE
-        validated_data['username'] = validated_data['email']
+        if (validated_data.get('role') or '').lower() == 'admin':
+            raise serializers.ValidationError({'role': 'Cannot assign admin role to team members.'})
+
+        parent = admin_user.active_tenant
+        email = validated_data['email'].strip().lower()
+        validated_data['email'] = email
+        validated_data['username'] = f"{parent.id}:{email}"
         password = validated_data.pop('password', None)
         if not password:
             raise serializers.ValidationError({'password': 'Password is required when creating a team member.'})
-        
-        # Set parent to the tenant owner
-        parent = admin_user.active_tenant
         
         member = User.objects.create_user(
             parent=parent,
@@ -620,6 +718,13 @@ class TeamMemberSerializer(serializers.ModelSerializer):
     def update(self, instance, validated_data):
         password = validated_data.pop('password', None)
         old_role = instance.role
+        if 'role' in validated_data and (validated_data['role'] or '').lower() == 'admin':
+            raise serializers.ValidationError({'role': 'Cannot promote a team member to admin.'})
+        if 'email' in validated_data:
+            new_email = validated_data['email'].strip().lower()
+            validated_data['email'] = new_email
+            tenant = instance.active_tenant
+            validated_data['username'] = f"{tenant.id}:{new_email}" if instance.parent_id else new_email
         if 'role' in validated_data and validated_data['role'] != old_role:
             instance._role_change_audited = True  # generic signal skips the role field
         instance = super().update(instance, validated_data)

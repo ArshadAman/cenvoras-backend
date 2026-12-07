@@ -40,7 +40,7 @@ def upload_bank_statement(request):
         )
 
     # Dispatch to Celery
-    process_bank_statement_csv.delay(statement.id, request.user.id, saved_path)
+    process_bank_statement_csv.delay(statement.id, request.user.active_tenant.id, saved_path)
 
     return Response({
         'message': 'Statement is being processed in the background.',
@@ -53,7 +53,7 @@ def upload_bank_statement(request):
 @permission_classes([IsAuthenticated])
 def reconciliation_status(request, statement_id):
     try:
-        statement = BankStatement.objects.get(pk=statement_id)
+        statement = BankStatement.objects.get(pk=statement_id, uploaded_by=request.user.active_tenant)
     except BankStatement.DoesNotExist:
         return Response({'error': 'Statement not found'}, status=404)
 
@@ -125,7 +125,7 @@ def reconciliation_status(request, statement_id):
 @permission_classes([IsAuthenticated])
 def reconcile_line(request, line_id):
     try:
-        line = BankStatementLine.objects.get(pk=line_id)
+        line = BankStatementLine.objects.get(pk=line_id, statement__uploaded_by=request.user.active_tenant)
     except BankStatementLine.DoesNotExist:
         return Response({'error': 'Line not found'}, status=404)
 
@@ -134,7 +134,7 @@ def reconcile_line(request, line_id):
         return Response({'error': 'Entry ID required'}, status=400)
 
     try:
-        entry = GeneralLedgerEntry.objects.get(pk=entry_id)
+        entry = GeneralLedgerEntry.objects.get(pk=entry_id, created_by=request.user.active_tenant)
     except GeneralLedgerEntry.DoesNotExist:
         return Response({'error': 'Entry not found'}, status=404)
 

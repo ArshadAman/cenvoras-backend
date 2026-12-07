@@ -76,19 +76,27 @@ class HRPermission(permissions.BasePermission):
 
         # Employee: limited access to specific viewsets
         if role == 'employee':
+            view_name = view.__class__.__name__
+            action = getattr(view, 'action', None)
             allowed_views = [
                 'LeaveApplicationViewSet', 'AttendanceViewSet', 'LeaveBalanceViewSet',
-                'EmployeeTaskViewSet', 'EmployeeQueryViewSet', 'LeaveTypeViewSet',
-                'EmployeeViewSet', 'EmployeeSalaryHistoryViewSet', 'OvertimeRecordViewSet',
-                'EmployeeAdvanceLoanViewSet', 'HRDocumentViewSet', 'PayslipViewSet',
-                'PayslipPDFView', 'HolidayViewSet'
+                'EmployeeTaskViewSet', 'EmployeeQueryViewSet', 'EmployeeNotificationViewSet',
+                'LeaveTypeViewSet', 'EmployeeViewSet', 'EmployeeSalaryHistoryViewSet',
+                'OvertimeRecordViewSet', 'EmployeeAdvanceLoanViewSet', 'HRDocumentViewSet',
+                'PayslipViewSet', 'PayslipPDFView', 'HolidayViewSet',
             ]
-            if view.__class__.__name__ in allowed_views:
+            if view_name in allowed_views:
                 if request.method == 'DELETE':
                     self.message = "Employees cannot delete records."
                     return False
-                if view.__class__.__name__ == 'HolidayViewSet' and request.method not in permissions.SAFE_METHODS:
-                    self.message = "Employees cannot create or edit holidays."
+                if view_name in ('HolidayViewSet', 'LeaveTypeViewSet', 'LeaveBalanceViewSet', 'EmployeeViewSet') and request.method not in permissions.SAFE_METHODS:
+                    self.message = "Employees cannot create or modify these records."
+                    return False
+                if view_name == 'AttendanceViewSet' and request.method not in permissions.SAFE_METHODS and action not in ('check_in', 'check_out'):
+                    self.message = "Employees can only use check-in / check-out for attendance."
+                    return False
+                if view_name in ('OvertimeRecordViewSet', 'EmployeeAdvanceLoanViewSet') and action in ('approve', 'reject', 'close'):
+                    self.message = "Employees cannot approve, reject, or close requests."
                     return False
                 return True
             self.message = "Employee role is not permitted to access this resource."

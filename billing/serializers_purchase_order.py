@@ -1,5 +1,6 @@
 from django.db import IntegrityError
 from rest_framework import serializers
+from cenvoras.serializer_fields import TenantScopedPrimaryKeyRelatedField, TenantScopedSerializerMixin
 from rest_framework.exceptions import APIException
 from .models import PurchaseOrder, PurchaseOrderItem, Vendor
 from inventory.serializers import ProductSerializer
@@ -18,7 +19,8 @@ class VendorSimpleSerializer(serializers.ModelSerializer):
         fields = ['id', 'name', 'email', 'phone', 'gstin']
 
 
-class PurchaseOrderItemSerializer(serializers.ModelSerializer):
+class PurchaseOrderItemSerializer(TenantScopedSerializerMixin, serializers.ModelSerializer):
+    tenant_field_map = {'product': 'created_by', 'batch': 'product__created_by'}
     product_name = serializers.CharField(write_only=True, required=False, allow_blank=True)
     product_display_name = serializers.CharField(source='product.name', read_only=True)
     description = serializers.CharField(required=False, allow_blank=True, default='')
@@ -68,11 +70,11 @@ class PurchaseOrderItemSerializer(serializers.ModelSerializer):
         return ret
 
 
-class PurchaseOrderSerializer(serializers.ModelSerializer):
+class PurchaseOrderSerializer(TenantScopedSerializerMixin, serializers.ModelSerializer):
     items = PurchaseOrderItemSerializer(many=True, required=False)
     vendor = VendorSimpleSerializer(read_only=True)
-    vendor_id = serializers.PrimaryKeyRelatedField(
-        queryset=Vendor.objects.all(), source='vendor', write_only=True, required=False, allow_null=True
+    vendor_id = TenantScopedPrimaryKeyRelatedField(
+        queryset=Vendor.objects.all(), tenant_field='created_by', source='vendor', write_only=True, required=False, allow_null=True
     )
     vendor_name = serializers.CharField(write_only=True, required=False, allow_blank=True)
     vendor_display_name = serializers.SerializerMethodField()

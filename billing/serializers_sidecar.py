@@ -4,6 +4,7 @@ from decimal import Decimal
 from uuid import UUID
 
 from rest_framework import serializers
+from cenvoras.serializer_fields import TenantScopedSerializerMixin
 from rest_framework.exceptions import APIException
 from subscription.services import can_auto_create_inventory_product
 from .models_sidecar import (
@@ -122,12 +123,14 @@ def _legacy_customer_gstins(serializer):
     cid = (getattr(serializer, 'initial_data', None) or {}).get('customer')
     if cid:
         try:
-            legacy += list(Customer.objects.filter(pk=cid).values_list('gstin', flat=True)[:1])
+            tenant = getattr(request.user, 'active_tenant', request.user) if request and getattr(request, 'user', None) else None
+            c_qs = Customer.objects.filter(pk=cid, created_by=tenant) if tenant else Customer.objects.filter(pk=cid)
+            legacy += list(c_qs.values_list('gstin', flat=True)[:1])
         except Exception:
             pass
     return legacy
 
-class TransactionMetaSerializer(serializers.ModelSerializer):
+class TransactionMetaSerializer(TenantScopedSerializerMixin, serializers.ModelSerializer):
     class Meta:
         model = TransactionMeta
         fields = ['status', 'delivery_status', 'delivery_boy', 'tags', 'bank_account_id', 'template_id', 'linked_challans']
@@ -505,7 +508,8 @@ class SalesOrderSerializer(serializers.ModelSerializer):
 
         return instance
 
-class DeliveryChallanItemSerializer(UQCQuantityMixin, serializers.ModelSerializer):
+class DeliveryChallanItemSerializer(TenantScopedSerializerMixin, UQCQuantityMixin, serializers.ModelSerializer):
+    tenant_field_map = {'product': 'created_by', 'batch': 'product__created_by'}
     id = serializers.IntegerField(required=False, allow_null=True)
     product = serializers.PrimaryKeyRelatedField(queryset=Product.objects.all(), required=False, allow_null=True)
     row_type = serializers.CharField(required=False, default='item')
@@ -648,7 +652,7 @@ class DeliveryChallanItemSerializer(UQCQuantityMixin, serializers.ModelSerialize
         return super().to_internal_value(mutable)
 
 
-class DeliveryChallanSerializer(serializers.ModelSerializer):
+class DeliveryChallanSerializer(TenantScopedSerializerMixin, serializers.ModelSerializer):
     items = DeliveryChallanItemSerializer(many=True, required=False)
     customer_name = serializers.CharField(required=False, allow_blank=True, allow_null=True)
     customer_address = serializers.CharField(required=False, allow_blank=True, allow_null=True)
@@ -907,7 +911,7 @@ class DeliveryChallanSerializer(serializers.ModelSerializer):
 
         return instance
 
-class PurchaseIndentItemSerializer(UQCQuantityMixin, serializers.ModelSerializer):
+class PurchaseIndentItemSerializer(TenantScopedSerializerMixin, UQCQuantityMixin, serializers.ModelSerializer):
     product_name = serializers.CharField(source='product.name', read_only=True)
     
     class Meta:
@@ -935,7 +939,8 @@ class PurchaseIndentSerializer(serializers.ModelSerializer):
         return indent
 
 
-class QuotationItemSerializer(UQCQuantityMixin, serializers.ModelSerializer):
+class QuotationItemSerializer(TenantScopedSerializerMixin, UQCQuantityMixin, serializers.ModelSerializer):
+    tenant_field_map = {'product': 'created_by', 'batch': 'product__created_by'}
     id = serializers.IntegerField(required=False, allow_null=True)
     product = serializers.PrimaryKeyRelatedField(queryset=Product.objects.all(), required=False, allow_null=True)
     row_type = serializers.CharField(required=False, default='item')
@@ -1068,7 +1073,7 @@ class QuotationItemSerializer(UQCQuantityMixin, serializers.ModelSerializer):
         return super().to_internal_value(mutable)
 
 
-class QuotationSerializer(serializers.ModelSerializer):
+class QuotationSerializer(TenantScopedSerializerMixin, serializers.ModelSerializer):
     items = QuotationItemSerializer(many=True, required=False)
     customer_name = serializers.CharField(required=False, allow_blank=True)
     customer_email = serializers.EmailField(write_only=True, required=False, allow_blank=True, allow_null=True)

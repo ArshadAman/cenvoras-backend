@@ -12,7 +12,20 @@ from django.http import HttpResponse
 from rest_framework import status
 from rest_framework.decorators import api_view, parser_classes, permission_classes
 from rest_framework.parsers import FormParser, MultiPartParser
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import BasePermission, IsAuthenticated
+
+
+class _IsRootTenantAdmin(BasePermission):
+    message = "Only the root tenant admin can access backup and migration endpoints."
+
+    def has_permission(self, request, view):
+        user = getattr(request, 'user', None)
+        return bool(
+            user
+            and user.is_authenticated
+            and getattr(user, 'role', None) == 'admin'
+            and getattr(user, 'parent_id', None) is None
+        )
 from rest_framework.response import Response
 
 from .backup_service import generate_complete_business_backup_zip
@@ -37,7 +50,7 @@ def _parse_optional_json(raw):
 
 
 @api_view(['POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, _IsRootTenantAdmin])
 @parser_classes([MultiPartParser, FormParser])
 def marg_preview_view(request):
     """
@@ -57,7 +70,7 @@ def marg_preview_view(request):
 
 
 @api_view(['POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, _IsRootTenantAdmin])
 @parser_classes([MultiPartParser, FormParser])
 def marg_dry_run_view(request):
     """
@@ -91,7 +104,7 @@ def marg_dry_run_view(request):
 
 
 @api_view(['POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, _IsRootTenantAdmin])
 @parser_classes([MultiPartParser, FormParser])
 def marg_commit_view(request):
     """
@@ -136,7 +149,7 @@ def marg_commit_view(request):
 
 
 @api_view(['POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, _IsRootTenantAdmin])
 @parser_classes([MultiPartParser, FormParser])
 def marg_dbf_dry_run_view(request):
     """
@@ -165,7 +178,7 @@ def marg_dbf_dry_run_view(request):
 
 
 @api_view(['POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, _IsRootTenantAdmin])
 @parser_classes([MultiPartParser, FormParser])
 def marg_dbf_commit_view(request):
     """
@@ -198,7 +211,7 @@ def marg_dbf_commit_view(request):
 
 
 @api_view(['POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, _IsRootTenantAdmin])
 @parser_classes([MultiPartParser, FormParser])
 def tally_dry_run_view(request):
     """
@@ -227,7 +240,7 @@ def tally_dry_run_view(request):
 
 
 @api_view(['POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, _IsRootTenantAdmin])
 @parser_classes([MultiPartParser, FormParser])
 def tally_commit_view(request):
     """
@@ -261,7 +274,7 @@ def tally_commit_view(request):
 
 
 @api_view(['GET'])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, _IsRootTenantAdmin])
 def complete_backup_zip_view(request):
     """
     Task 3.1: 1-Click Complete Business Backup ZIP download for Data Sovereignty.

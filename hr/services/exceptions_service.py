@@ -87,6 +87,7 @@ def scan_payroll_exceptions(payroll_run_id):
 
         # 3. Missing Salary Structure Assignment
         assignment = EmployeeSalaryAssignment.objects.filter(
+            tenant=tenant,
             employee=emp,
             effective_from__lte=end_date,
         ).order_by(*LATEST_ASSIGNMENT_ORDER).first()
@@ -118,6 +119,7 @@ def scan_payroll_exceptions(payroll_run_id):
 
         # 5. Attendance Not Submitted / Missing Days
         attendance_count = AttendanceRecord.objects.filter(
+            tenant=tenant,
             employee=emp,
             date__range=(max(start_date, emp.date_of_joining), end_date),
         ).count()
@@ -155,6 +157,7 @@ def scan_payroll_exceptions(payroll_run_id):
 
         # 7. Unapproved Overtime
         unapproved_overtime = OvertimeRecord.objects.filter(
+            tenant=tenant,
             employee=emp,
             status='pending',
             date__range=(start_date, end_date),

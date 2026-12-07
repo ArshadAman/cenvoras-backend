@@ -94,7 +94,7 @@ def _assignment(employee, year, month):
     from hr.models import EmployeeSalaryAssignment
     end = datetime.date(year, month, calendar.monthrange(year, month)[1])
     from hr.models import LATEST_ASSIGNMENT_ORDER
-    qs = EmployeeSalaryAssignment.objects.filter(employee=employee).select_related('salary_structure')
+    qs = EmployeeSalaryAssignment.objects.filter(tenant=employee.tenant, employee=employee).select_related('salary_structure')
     return qs.filter(effective_from__lte=end).order_by(*LATEST_ASSIGNMENT_ORDER).first() \
         or qs.order_by('effective_from', '-created_at', '-id').first()
 
@@ -102,7 +102,7 @@ def _assignment(employee, year, month):
 def _assignment_is_fallback(employee, year, month):
     from hr.models import EmployeeSalaryAssignment
     end = datetime.date(year, month, calendar.monthrange(year, month)[1])
-    return not EmployeeSalaryAssignment.objects.filter(employee=employee, effective_from__lte=end).exists()
+    return not EmployeeSalaryAssignment.objects.filter(tenant=employee.tenant, employee=employee, effective_from__lte=end).exists()
 
 
 def monthly_full_gross(employee, year, month):

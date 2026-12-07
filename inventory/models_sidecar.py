@@ -13,6 +13,13 @@ class ProductMeta(models.Model):
     Ref: Features 12, 14, 16, 20, 21, 26, 37, 53, 66 (Partially)
     """
     product = models.OneToOneField(Product, on_delete=models.CASCADE, related_name='meta')
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name='product_metas',
+    )
     
     # Feature 12: Secondary Stock (held at distributor)
     secondary_stock = models.DecimalField(max_digits=10, decimal_places=2, default=0, null=True, blank=True, help_text="Stock held at distributor/secondary location")
@@ -44,7 +51,7 @@ class ProductMeta(models.Model):
     bundle_items = models.JSONField(default=list, blank=True, help_text="Items to auto-add when this product is billed")
     
     # Feature 72: Barcode/QR
-    barcode = models.CharField(max_length=100, blank=True, null=True, unique=True, help_text="EAN/UPC barcode for scanning")
+    barcode = models.CharField(max_length=100, blank=True, null=True, help_text="EAN/UPC barcode for scanning")
     expiry_date = models.DateField(null=True, blank=True, help_text="Default expiry date for the product")
     
     # Feature 66: Returnable Packaging (Caret/Crate)
@@ -61,7 +68,18 @@ class ProductMeta(models.Model):
     require_batch_dates = models.BooleanField(default=False, help_text="Require manufacturing and expiry dates on batch creation/split")
 
     
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['created_by', 'barcode'],
+                condition=models.Q(barcode__isnull=False),
+                name='uniq_productmeta_created_by_barcode',
+            )
+        ]
+
     def save(self, *args, **kwargs):
+        if not self.created_by_id and self.product_id:
+            self.created_by_id = self.product.created_by_id
         if self.barcode == '':
             self.barcode = None
         super().save(*args, **kwargs)

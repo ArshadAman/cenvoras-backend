@@ -1,3 +1,5 @@
+import uuid
+
 from django.db.models import Count, Q
 from django.http import HttpResponse
 from django.utils import timezone
@@ -516,9 +518,30 @@ class LeadViewSet(viewsets.ModelViewSet):
             'campaign', 'campaign__group', 'assigned_caller', 'assigned_closer', 'called_by'
         ).prefetch_related('call_logs', 'stages')
 
-        campaign_id = self.request.query_params.get('campaign')
-        if campaign_id:
-            qs = qs.filter(campaign_id=campaign_id)
+        campaign_ids = self.request.query_params.get('campaign_ids')
+        if campaign_ids is not None:
+            raw_campaign_ids = [value.strip() for value in campaign_ids.split(',') if value.strip()]
+            try:
+                parsed_campaign_ids = [uuid.UUID(value) for value in raw_campaign_ids]
+            except (TypeError, ValueError, AttributeError):
+                raise ValidationError({'campaign_ids': 'Provide comma-separated campaign IDs.'})
+            qs = qs.filter(campaign_id__in=parsed_campaign_ids)
+        else:
+            campaign_id = self.request.query_params.get('campaign')
+            if campaign_id:
+                qs = qs.filter(campaign_id=campaign_id)
+
+        metric = self.request.query_params.get('metric')
+        metric_filters = {
+            'called': Q(called_at__isnull=False),
+            'approved': Q(status__in=['approved', 'in_stages', 'completed']),
+            'closed': Q(status='completed'),
+        }
+        if metric and metric != 'total':
+            if metric not in metric_filters:
+                raise ValidationError({'metric': 'Choose total, called, approved, or closed.'})
+            qs = qs.filter(metric_filters[metric])
+
         lead_status = self.request.query_params.get('status')
         if lead_status:
             statuses = [s.strip() for s in lead_status.split(',') if s.strip()]

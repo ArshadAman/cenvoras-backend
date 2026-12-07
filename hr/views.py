@@ -583,15 +583,41 @@ class EmployeeViewSet(viewsets.ModelViewSet):
 
     def perform_update(self, serializer):
         instance = serializer.instance
+        tenant = getattr(self.request.user, 'active_tenant', self.request.user)
+        portal_user = instance.user
+        new_email = serializer.validated_data.get('personal_email', instance.personal_email)
+        normalized_email = (new_email or '').strip().lower()
+        sync_portal_email = bool(
+            portal_user
+            and portal_user.role == 'employee'
+            and portal_user.parent_id == tenant.id
+            and normalized_email
+            and normalized_email != (portal_user.email or '').strip().lower()
+        )
+        portal_username = f'{tenant.id}:{normalized_email}' if sync_portal_email else None
+
+        if sync_portal_email:
+            from django.contrib.auth import get_user_model
+
+            User = get_user_model()
+            if User.objects.filter(username=portal_username).exclude(pk=portal_user.pk).exists():
+                raise ValidationError({
+                    'personal_email': 'A portal account with this email already exists in your organization.'
+                })
+
         before = {
             'full_name': instance.full_name,
             'status': instance.status,
             'department_id': str(instance.department_id) if instance.department_id else None,
             'designation_id': str(instance.designation_id) if instance.designation_id else None,
         }
-        updated = serializer.save()
+        with transaction.atomic():
+            updated = serializer.save()
+            if sync_portal_email:
+                portal_user.email = normalized_email
+                portal_user.username = portal_username
+                portal_user.save(update_fields=['email', 'username'])
         if updated.personal_email and not updated.user:
-            tenant = getattr(self.request.user, 'active_tenant', self.request.user)
             self._provision_portal_user(updated, tenant, updated.personal_email.strip())
         if updated.user and updated.full_name:
             parts = updated.full_name.strip().split(maxsplit=1)

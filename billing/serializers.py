@@ -1,5 +1,6 @@
 from billing.uqc import UQCQuantityMixin
 from rest_framework import serializers
+from cenvoras.serializer_fields import TenantScopedSerializerMixin
 from rest_framework.exceptions import APIException
 from .models import PurchaseBill, PurchaseBillItem, SalesInvoice, SalesInvoiceItem, Customer, Vendor, Payment
 from .models_sidecar import TransactionMeta, SalesOrder, SalesOrderItem, DeliveryChallan, DeliveryChallanItem, PurchaseIndent, PurchaseIndentItem, InvoiceSettings
@@ -125,7 +126,8 @@ class CustomerField(serializers.Field):
     def to_representation(self, value):
         return str(value)
 
-class PurchaseBillItemSerializer(UQCQuantityMixin, serializers.ModelSerializer):
+class PurchaseBillItemSerializer(TenantScopedSerializerMixin, UQCQuantityMixin, serializers.ModelSerializer):
+    tenant_field_map = {'product': 'created_by', 'batch': 'product__created_by'}
     product = ProductField()
     product_detail = serializers.SerializerMethodField(read_only=True)
     hsn_sac_code = serializers.CharField(required=False, allow_blank=True, allow_null=True)
@@ -251,7 +253,7 @@ class PurchaseBillItemSerializer(UQCQuantityMixin, serializers.ModelSerializer):
             
         return validated_data
 
-class PurchaseBillSerializer(serializers.ModelSerializer):
+class PurchaseBillSerializer(TenantScopedSerializerMixin, serializers.ModelSerializer):
     items = PurchaseBillItemSerializer(many=True)
     created_by = serializers.PrimaryKeyRelatedField(read_only=True)
     meta = TransactionMetaSerializer(required=False)
@@ -327,7 +329,10 @@ class PurchaseBillSerializer(serializers.ModelSerializer):
         legacy = [getattr(self.instance, 'vendor_gstin', None)]
         vendor_id = (self.initial_data or {}).get('vendor') if hasattr(self, 'initial_data') else None
         if vendor_id:
-            legacy += list(Vendor.objects.filter(pk=vendor_id).values_list('gstin', flat=True)[:1])
+            request = self.context.get('request')
+            tenant = getattr(request.user, 'active_tenant', request.user) if request and getattr(request, 'user', None) else None
+            v_qs = Vendor.objects.filter(pk=vendor_id, created_by=tenant) if tenant else Vendor.objects.filter(pk=vendor_id)
+            legacy += list(v_qs.values_list('gstin', flat=True)[:1])
         try:
             return validate_gstin_format(value, legacy=legacy) or None
         except ValueError as exc:
@@ -607,7 +612,8 @@ class PurchaseBillSerializer(serializers.ModelSerializer):
             ret['gst_treatment'] = 'unregistered'
         return ret
 
-class SalesInvoiceItemSerializer(UQCQuantityMixin, serializers.ModelSerializer):
+class SalesInvoiceItemSerializer(TenantScopedSerializerMixin, UQCQuantityMixin, serializers.ModelSerializer):
+    tenant_field_map = {'product': 'created_by', 'batch': 'product__created_by'}
     id = serializers.UUIDField(required=False, allow_null=True)
     product = ProductField(required=False, allow_null=True)
     row_type = serializers.CharField(required=False, default='item')
@@ -945,7 +951,7 @@ class SalesInvoiceItemSerializer(UQCQuantityMixin, serializers.ModelSerializer):
             print("DEBUG SalesInvoiceItemSerializer: Super call error -", error_msg)
             raise serializers.ValidationError({'non_field_errors': [error_msg]})
 
-class SalesInvoiceSerializer(serializers.ModelSerializer):
+class SalesInvoiceSerializer(TenantScopedSerializerMixin, serializers.ModelSerializer):
     items = SalesInvoiceItemSerializer(many=True, required=False)
     created_by = serializers.PrimaryKeyRelatedField(read_only=True)
     customer_details = serializers.SerializerMethodField(read_only=True)
@@ -1923,7 +1929,7 @@ class CustomerSerializer(serializers.ModelSerializer):
         ret['shipping_addresses'] = getattr(meta, 'shipping_addresses', []) or []
         return ret
 
-class PaymentSerializer(serializers.ModelSerializer):
+class PaymentSerializer(TenantScopedSerializerMixin, serializers.ModelSerializer):
     created_by = serializers.PrimaryKeyRelatedField(read_only=True)
     customer_name = serializers.CharField(source='customer.name', read_only=True)
     invoice_number = serializers.CharField(source='invoice.invoice_number', read_only=True, default='')

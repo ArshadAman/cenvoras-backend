@@ -1,8 +1,9 @@
 from rest_framework import serializers
+from cenvoras.serializer_fields import TenantScopedSerializerMixin
 from .models import Account, GeneralLedgerEntry
 
 
-class AccountSerializer(serializers.ModelSerializer):
+class AccountSerializer(TenantScopedSerializerMixin, serializers.ModelSerializer):
     """Serializer for Chart of Accounts"""
     created_by = serializers.PrimaryKeyRelatedField(read_only=True)
     parent_account_name = serializers.CharField(source='parent_account.name', read_only=True)
@@ -39,7 +40,7 @@ class AccountSerializer(serializers.ModelSerializer):
         return super().create(validated_data)
 
 
-class GeneralLedgerEntrySerializer(serializers.ModelSerializer):
+class GeneralLedgerEntrySerializer(TenantScopedSerializerMixin, serializers.ModelSerializer):
     """Serializer for General Ledger entries with full partner and document context"""
     account_name = serializers.CharField(source='account.name', read_only=True)
     account_code = serializers.CharField(source='account.code', read_only=True)

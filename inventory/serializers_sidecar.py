@@ -2,6 +2,7 @@ from billing.uqc import UQCQuantityMixin
 from billing.uqc import to_qty
 from django.db import transaction
 from rest_framework import serializers
+from cenvoras.serializer_fields import TenantScopedPrimaryKeyRelatedField, TenantScopedSerializerMixin
 from .models import Product, ProductBatch, Warehouse
 from .models_sidecar import ProductMeta, BillOfMaterial, StockJournal, StockJournalItem
 from .stock_sync import apply_stock_delta
@@ -22,6 +23,17 @@ class ProductMetaSerializer(serializers.ModelSerializer):
     def validate_barcode(self, value):
         if value == '':
             return None
+        if value:
+            from cenvoras.serializer_fields import resolve_serializer_tenant
+            tenant = resolve_serializer_tenant(self.context)
+            if tenant is not None:
+                qs = ProductMeta.objects.filter(created_by=tenant, barcode=value)
+                if self.instance and self.instance.pk:
+                    qs = qs.exclude(pk=self.instance.pk)
+                elif self.parent and getattr(self.parent, 'instance', None):
+                    qs = qs.exclude(product=self.parent.instance)
+                if qs.exists():
+                    raise serializers.ValidationError('A product with this barcode already exists in your inventory.')
         return value
 
     class Meta:
@@ -34,10 +46,11 @@ class ProductMetaSerializer(serializers.ModelSerializer):
         ]
 
 class BillOfMaterialSerializer(serializers.ModelSerializer):
-    finished_good = serializers.PrimaryKeyRelatedField(
-        queryset=Product.objects.all(), 
-        required=False, 
-        allow_null=True
+    finished_good = TenantScopedPrimaryKeyRelatedField(
+        queryset=Product.objects.all(),
+        tenant_field='created_by',
+        required=False,
+        allow_null=True,
     )
     finished_good_display = serializers.SerializerMethodField()
     
@@ -55,20 +68,29 @@ class BillOfMaterialSerializer(serializers.ModelSerializer):
             return obj.finished_good.name
         return obj.finished_good_name
 
-class StockJournalItemSerializer(UQCQuantityMixin, serializers.ModelSerializer):
+class StockJournalItemSerializer(TenantScopedSerializerMixin, UQCQuantityMixin, serializers.ModelSerializer):
+    tenant_field_map = {'product': 'created_by', 'batch': 'product__created_by'}
     product_name = serializers.CharField(source='product.name', read_only=True)
     batch_number = serializers.CharField(source='batch.batch_number', read_only=True, allow_null=True)
-    batch = serializers.PrimaryKeyRelatedField(
+    batch = TenantScopedPrimaryKeyRelatedField(
         queryset=ProductBatch.objects.all(),
+        tenant_field='product__created_by',
         required=False,
         allow_null=True,
     )
+
+    def validate(self, attrs):
+        product = attrs.get('product')
+        batch = attrs.get('batch')
+        if batch and product and batch.product_id != product.id:
+            raise serializers.ValidationError({'batch': 'Batch does not belong to the selected product.'})
+        return attrs
 
     class Meta:
         model = StockJournalItem
         fields = ['id', 'product', 'product_name', 'batch', 'batch_number', 'quantity']
 
-class StockJournalSerializer(serializers.ModelSerializer):
+class StockJournalSerializer(TenantScopedSerializerMixin, serializers.ModelSerializer):
     items = StockJournalItemSerializer(many=True)
     warehouse_name = serializers.CharField(source='warehouse.name', read_only=True)
     created_by = serializers.PrimaryKeyRelatedField(read_only=True)

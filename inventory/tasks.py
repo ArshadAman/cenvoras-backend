@@ -449,10 +449,12 @@ def process_bulk_upload_csv(self, file_path_or_content: str, user_id: str):
             task_id = getattr(self.request, 'id', None) if self else None
             if task_id:
                 _cache.set(f"bulk_upload_results_{task_id}", details, timeout=86400)
+                _cache.set(f"task_owner:{task_id}", str(user_id), timeout=86400)
         except Exception:
             pass
 
         return {
+            "tenant_id": str(user_id),
             "created_count": created_count,
             "updated_count": updated_count,
             "skipped_count": skipped_count,

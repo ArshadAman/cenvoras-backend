@@ -460,6 +460,66 @@ class LeadOpsTests(APITestCase):
         res_api_blocked = self.client.get(reverse('lead-ops-lead-list'))
         self.assertEqual(res_api_blocked.status_code, status.HTTP_403_FORBIDDEN)
 
+    def test_lead_status_readonly_locked_import_and_group_membership_checks(self):
+        group = EmployeeGroup.objects.create(
+            tenant=self.tenant1,
+            department=self.dept_sales,
+            name='Security Team',
+            manager=self.manager1,
+            coordinator=self.emp1,
+        )
+        group.members.add(self.emp1)  # emp2 is NOT in this group
+        campaign = LeadCampaign.objects.create(
+            tenant=self.tenant1,
+            group=group,
+            name='Security Campaign',
+            locked_by_manager=True,
+        )
+        lead = Lead.objects.create(
+            tenant=self.tenant1,
+            campaign=campaign,
+            name='Test Prospect',
+            status='new',
+        )
+
+        # 1. Lead.status is read-only on PATCH
+        self.client.force_authenticate(user=self.emp_user1)
+        res_patch = self.client.patch(
+            reverse('lead-ops-lead-detail', args=[lead.id]),
+            {'name': 'Updated Prospect', 'status': 'approved'},
+            format='json',
+        )
+        self.assertEqual(res_patch.status_code, status.HTTP_200_OK)
+        lead.refresh_from_db()
+        self.assertEqual(lead.status, 'new')
+
+        # 2. Coordinator blocked from import_commit when campaign.locked_by_manager=True
+        csv_content = b"Name,Phone\nNew Lead,9991112222\n"
+        csv_file = SimpleUploadedFile('locked.csv', csv_content, content_type='text/csv')
+        res_import_locked = self.client.post(
+            reverse('lead-ops-campaign-import-commit', args=[campaign.id]),
+            {'file': csv_file},
+            format='multipart',
+        )
+        self.assertEqual(res_import_locked.status_code, status.HTTP_403_FORBIDDEN)
+
+        # 3. bulk_assign, approve, reassign_closer reject emp2 (not in campaign group)
+        res_bulk = self.client.post(reverse('lead-ops-lead-bulk-assign'), {
+            'lead_ids': [str(lead.id)],
+            'employee_id': str(self.emp2.id),
+        }, format='json')
+        self.assertEqual(res_bulk.status_code, status.HTTP_400_BAD_REQUEST)
+
+        res_app = self.client.post(reverse('lead-ops-lead-approve', args=[lead.id]), {
+            'closer_id': str(self.emp2.id),
+        }, format='json')
+        self.assertEqual(res_app.status_code, status.HTTP_400_BAD_REQUEST)
+
+        res_reassign = self.client.post(reverse('lead-ops-lead-reassign-closer', args=[lead.id]), {
+            'employee_id': str(self.emp2.id),
+        }, format='json')
+        self.assertEqual(res_reassign.status_code, status.HTTP_400_BAD_REQUEST)
+
     def test_auto_portal_login_on_update_and_password_reset(self):
         # Create employee without email (no user yet)
         emp_no_login = Employee.objects.create(

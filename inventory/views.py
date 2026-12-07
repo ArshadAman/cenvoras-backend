@@ -690,17 +690,18 @@ def bulk_upload_products(request):
     except Exception as e:
         return Response({'error': f'Unable to process CSV file: {str(e)}'}, status=status.HTTP_400_BAD_REQUEST)
 
-    # Generate task ID and store CSV payload in Redis cache (accessible by all containers/workers)
+    tenant = getattr(request.user, 'active_tenant', request.user)
     task_id = str(uuid.uuid4())
     cache_key = f"bulk_upload_csv_payload_{task_id}"
     try:
         cache.set(cache_key, csv_content, timeout=1800)  # 30 minutes TTL
+        cache.set(f"task_owner:{task_id}", str(tenant.id), timeout=86400)
     except Exception as e:
         logger.warning(f"Failed to cache CSV in Redis: {e}")
 
     try:
         task = process_bulk_upload_csv.apply_async(
-            args=[cache_key, str(request.user.id)],
+            args=[cache_key, str(tenant.id)],
             task_id=task_id
         )
         return Response(
@@ -747,6 +748,10 @@ def inventory_csv_job_status(request, task_id):
     """
     Returns progress and status for an ongoing inventory CSV bulk upload task.
     """
+    tenant = getattr(request.user, 'active_tenant', request.user)
+    owner = cache.get(f"task_owner:{task_id}")
+    if owner is None or str(owner) != str(tenant.id):
+        return Response({'error': 'Task not found.'}, status=status.HTTP_404_NOT_FOUND)
     task = AsyncResult(task_id)
     payload = {
         'task_id': task_id,

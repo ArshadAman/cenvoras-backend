@@ -366,7 +366,8 @@ class DocumentSyncService:
                 try:
                     import uuid
                     uuid_obj = uuid.UUID(prod_val)
-                    prod_obj = Product.objects.filter(id=uuid_obj).first()
+                    tenant = getattr(document, 'created_by', user)
+                    prod_obj = Product.objects.filter(id=uuid_obj, created_by=tenant).first()
                     clean_data['product'] = prod_obj
                 except ValueError:
                     tenant = getattr(document, 'created_by', user)

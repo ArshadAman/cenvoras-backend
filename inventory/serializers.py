@@ -2,6 +2,7 @@ from billing.uqc import QuantityAsNumberMixin, UQCQuantityMixin
 from billing.uqc import to_qty
 import re
 from rest_framework import serializers
+from cenvoras.serializer_fields import TenantScopedPrimaryKeyRelatedField, TenantScopedSerializerMixin
 from .models import Product, Warehouse, StockPoint, StockTransfer, StockTransferItem, ProductBatch, ProductMeta, BillOfMaterial, StockJournal, StockJournalItem
 from .models_sidecar import ProductMeta, BillOfMaterial, StockJournal
 from .serializers_sidecar import ProductMetaSerializer, BillOfMaterialSerializer, StockJournalSerializer
@@ -83,7 +84,8 @@ class ProductSerializer(QuantityAsNumberMixin, serializers.ModelSerializer):
         meta_data = validated_data.pop('meta', None)
         # Explicitly set created_by from context if not present (usually validation handles this but good to be safe)
         if 'created_by' not in validated_data:
-             validated_data['created_by'] = self.context['request'].user
+             req_user = self.context['request'].user
+             validated_data['created_by'] = getattr(req_user, 'active_tenant', req_user)
 
         product = Product.objects.create(**validated_data)
         
@@ -228,9 +230,17 @@ class StockPointSerializer(QuantityAsNumberMixin, serializers.ModelSerializer):
             'last_updated',
         ]
 
-class StockTransferItemSerializer(UQCQuantityMixin, serializers.ModelSerializer):
+class StockTransferItemSerializer(TenantScopedSerializerMixin, UQCQuantityMixin, serializers.ModelSerializer):
+    tenant_field_map = {'product': 'created_by', 'batch': 'product__created_by'}
     product_name = serializers.CharField(source='product.name', read_only=True)
     batch_number = serializers.CharField(source='batch.batch_number', read_only=True)
+
+    def validate(self, attrs):
+        product = attrs.get('product')
+        batch = attrs.get('batch')
+        if batch and product and batch.product_id != product.id:
+            raise serializers.ValidationError({'batch': 'Batch does not belong to the selected product.'})
+        return attrs
 
     class Meta:
         model = StockTransferItem
@@ -238,7 +248,7 @@ class StockTransferItemSerializer(UQCQuantityMixin, serializers.ModelSerializer)
         read_only_fields = ['rate', 'value']
         extra_kwargs = {'batch': {'required': False}}
 
-class StockTransferSerializer(serializers.ModelSerializer):
+class StockTransferSerializer(TenantScopedSerializerMixin, serializers.ModelSerializer):
     """UAT P1 #15: same-GSTIN transfer = delivery challan at WAC, no GST, capped at stock on hand."""
     items = StockTransferItemSerializer(many=True)
     source_warehouse_name = serializers.CharField(source='source_warehouse.name', read_only=True)
@@ -388,7 +398,7 @@ class StockTransferSerializer(serializers.ModelSerializer):
 
 from .models_pricing import PriceList, PriceListItem, Scheme
 
-class PriceListItemSerializer(serializers.ModelSerializer):
+class PriceListItemSerializer(TenantScopedSerializerMixin, serializers.ModelSerializer):
     product_name = serializers.CharField(source='product.name', read_only=True)
 
     class Meta:
@@ -406,7 +416,8 @@ class PriceListSerializer(serializers.ModelSerializer):
 
     def create(self, validated_data):
         items_data = validated_data.pop('items', [])
-        validated_data['created_by'] = self.context['request'].user
+        req_user = self.context['request'].user
+        validated_data['created_by'] = getattr(req_user, 'active_tenant', req_user)
         price_list = PriceList.objects.create(**validated_data)
         for item_data in items_data:
             PriceListItem.objects.create(price_list=price_list, **item_data)
@@ -424,7 +435,7 @@ class PriceListSerializer(serializers.ModelSerializer):
         return instance
 
 
-class SchemeSerializer(serializers.ModelSerializer):
+class SchemeSerializer(TenantScopedSerializerMixin, serializers.ModelSerializer):
     product_name = serializers.CharField(source='product.name', read_only=True)
     free_product_name = serializers.CharField(source='free_product.name', read_only=True, default=None)
 

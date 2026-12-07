@@ -464,8 +464,12 @@ class AIChatView(APIView):
                         f"**{len(entities.get('items') or [])}** item(s). Review & save to allocate an invoice number."
                     )
                     return Response({"answer": answer, "action": action, "question": question, "mode": "gemini"})
-                except Customer.DoesNotExist:
-                    cache.delete(session_key)
+                except Exception as exc:
+                    from django.core.exceptions import ValidationError as DjangoValidationError
+                    if isinstance(exc, (Customer.DoesNotExist, ValueError, TypeError, DjangoValidationError)):
+                        cache.delete(session_key)
+                    else:
+                        raise
             else:
                 # Fallback to name search if they typed instead of clicking
                 from .services.invoice_service import search_customers
@@ -488,7 +492,8 @@ class AIChatView(APIView):
                     return Response({"answer": answer, "action": action, "question": question, "mode": "gemini"})
 
         # Parse intent
-        parsed = command_parser.parse(question, context)
+        tenant = getattr(user, 'active_tenant', user)
+        parsed = command_parser.parse(question, context, tenant_id=str(tenant.id))
         
         if parsed and parsed.get('intent') == 'create_invoice':
             entities = parsed.get('entities', {})

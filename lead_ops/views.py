@@ -261,8 +261,11 @@ class LeadCampaignViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['post'], url_path='import-commit')
     def import_commit(self, request, pk=None):
         campaign = self.get_object()
-        if not (is_group_manager(request.user, campaign.group) or is_group_coordinator(request.user, campaign.group)):
+        is_mgr = is_group_manager(request.user, campaign.group)
+        if not (is_mgr or is_group_coordinator(request.user, campaign.group)):
             return Response({'error': 'Only Manager or Coordinator can import leads.'}, status=status.HTTP_403_FORBIDDEN)
+        if campaign.locked_by_manager and not is_mgr:
+            return Response({'error': 'Campaign is locked by Manager.'}, status=status.HTTP_403_FORBIDDEN)
         uploaded = request.FILES.get('file')
         if not uploaded:
             return Response({'error': 'Please upload a CSV or Excel file.'}, status=status.HTTP_400_BAD_REQUEST)
@@ -623,6 +626,8 @@ class LeadViewSet(viewsets.ModelViewSet):
                 return Response({'error': 'Only Manager or Coordinator can assign leads.'}, status=status.HTTP_403_FORBIDDEN)
             if lead.locked_by_manager and not is_mgr:
                 return Response({'error': f'Lead "{lead.name}" is locked by the Group Manager.'}, status=status.HTTP_403_FORBIDDEN)
+            if group.coordinator_id != emp.id and not group.members.filter(id=emp.id).exists():
+                return Response({'error': 'Target employee must belong to the campaign group.'}, status=status.HTTP_400_BAD_REQUEST)
 
         for lead in leads:
             setattr(lead, target_field, emp)
@@ -769,6 +774,8 @@ class LeadViewSet(viewsets.ModelViewSet):
             ).first()
             if not closer:
                 return Response({'error': 'Closer must be an active employee with a portal login.'}, status=status.HTTP_400_BAD_REQUEST)
+            if group.coordinator_id != closer.id and not group.members.filter(id=closer.id).exists():
+                return Response({'error': 'Closer must belong to the campaign group.'}, status=status.HTTP_400_BAD_REQUEST)
 
         _ensure_default_stages(lead.campaign)
         has_stages = LeadStageProgress.objects.filter(lead=lead).exists()
@@ -861,6 +868,8 @@ class LeadViewSet(viewsets.ModelViewSet):
         emp = Employee.objects.filter(id=employee_id, tenant=lead.tenant, status='active', user__isnull=False).first()
         if not emp:
             return Response({'error': 'Closer must be an active employee with a portal login.'}, status=status.HTTP_400_BAD_REQUEST)
+        if group.coordinator_id != emp.id and not group.members.filter(id=emp.id).exists():
+            return Response({'error': 'Closer must belong to the campaign group.'}, status=status.HTTP_400_BAD_REQUEST)
 
         before_closer = str(lead.assigned_closer_id) if lead.assigned_closer_id else None
         lead.assigned_closer = emp

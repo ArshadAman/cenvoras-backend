@@ -518,13 +518,13 @@ def gstr1_report(request):
     if not date_from or not date_to:
         return Response({"error": "date_from and date_to are required"}, status=400)
 
-    # Fetch User State (Place of Supply Origin)
-    user_state_code = request.user.state
+    tenant = getattr(request.user, 'active_tenant', request.user)
+    # Fetch Tenant State (Place of Supply Origin)
+    user_state_code = tenant.state
     if not user_state_code:
         # Default or Error? For now handle gracefully.
         user_state_code = "" 
 
-    tenant = getattr(request.user, 'active_tenant', request.user)
     invoices = SalesInvoice.objects.filter(
         created_by=tenant,
         invoice_date__gte=date_from,

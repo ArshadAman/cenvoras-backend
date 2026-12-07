@@ -7,9 +7,9 @@ class CommandParser:
     def __init__(self):
         self.gemini = gemini_service
     
-    def parse(self, user_input, context=None):
+    def parse(self, user_input, context=None, tenant_id=None):
         """Parse user command using Gemini AI"""
-        return self.gemini.parse_command(user_input, context)
+        return self.gemini.parse_command(user_input, context, tenant_id=tenant_id)
     
     def preprocess_input(self, user_input):
         """Clean and preprocess user input"""

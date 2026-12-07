@@ -279,7 +279,7 @@ def balance_sheet_account_detail(request, account_id):
     Drill-down for a specific balance-sheet account.
     Query Params: ?as_of=YYYY-MM-DD
     """
-    user = request.user
+    user = getattr(request.user, 'active_tenant', request.user)
     as_of = request.query_params.get('as_of')
 
     account = get_object_or_404(
@@ -346,7 +346,7 @@ def cashbook(request):
     Cashbook — All cash (debit/credit) entries sorted by date.
     Query Params: ?from=YYYY-MM-DD&to=YYYY-MM-DD
     """
-    user = request.user
+    user = getattr(request.user, 'active_tenant', request.user)
     from_date = request.query_params.get('from')
     to_date = request.query_params.get('to')
 

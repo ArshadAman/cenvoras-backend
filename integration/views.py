@@ -40,7 +40,8 @@ class PublicProductListView(generics.ListAPIView):
     serializer_class = ProductSerializer
 
     def get_queryset(self):
-        return Product.objects.filter(created_by=self.request.user, sale_price__gt=0)
+        tenant = getattr(self.request.user, 'active_tenant', self.request.user)
+        return Product.objects.filter(created_by=tenant, sale_price__gt=0)
 
 
 class PublicOrderCreateView(APIView):
@@ -50,7 +51,7 @@ class PublicOrderCreateView(APIView):
     @transaction.atomic
     def post(self, request):
         data = request.data
-        user = request.user
+        user = getattr(request.user, 'active_tenant', request.user)
         
         customer_data = data.get('customer', {})
         phone = customer_data.get('phone')
@@ -165,6 +166,9 @@ class SendCustomEmailView(APIView):
         if not recipient or not body:
             return Response({'error': 'recipient and body are required'}, status=status.HTTP_400_BAD_REQUEST)
         tenant = getattr(request.user, 'active_tenant', request.user)
+        if related_id and related_model == 'SalesInvoice':
+            if not SalesInvoice.objects.filter(id=related_id, created_by=tenant).exists():
+                return Response({'error': 'Invoice not found'}, status=status.HTTP_404_NOT_FOUND)
         result = send_email(
             tenant, recipient, subject, body,
             related_model=related_model, related_id=related_id,
@@ -226,10 +230,12 @@ class NotificationTemplateListView(generics.ListCreateAPIView):
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        return NotificationTemplate.objects.filter(user=self.request.user)
+        tenant = getattr(self.request.user, 'active_tenant', self.request.user)
+        return NotificationTemplate.objects.filter(user=tenant)
 
     def perform_create(self, serializer):
-        serializer.save(user=self.request.user)
+        tenant = getattr(self.request.user, 'active_tenant', self.request.user)
+        serializer.save(user=tenant)
 
 
 # =============================================================================
@@ -271,7 +277,7 @@ class DataExportView(APIView):
     permission_classes = [IsManagerOrAdmin]
 
     def get(self, request):
-        user = request.user
+        user = getattr(request.user, 'active_tenant', request.user)
         export_format = (request.query_params.get('format') or 'json').lower()
         
         products = list(Product.objects.filter(created_by=user).values(
@@ -358,7 +364,7 @@ class DataImportView(APIView):
     def post(self, request):
         import_format = (request.query_params.get('format') or request.data.get('format') or 'json').lower()
         data = request.data
-        user = request.user
+        user = getattr(request.user, 'active_tenant', request.user)
         imported = {"products": 0, "customers": 0, "invoices": 0, "payments": 0}
 
         def parse_decimal(value, default='0'):
@@ -497,10 +503,12 @@ class ApiKeyListCreateView(generics.ListCreateAPIView):
 
     def get_queryset(self):
         if getattr(self, 'swagger_fake_view', False): return ApiKey.objects.none()
-        return ApiKey.objects.filter(user=self.request.user)
+        tenant = getattr(self.request.user, 'active_tenant', self.request.user)
+        return ApiKey.objects.filter(user=tenant)
 
     def perform_create(self, serializer):
-        serializer.save(user=self.request.user)
+        tenant = getattr(self.request.user, 'active_tenant', self.request.user)
+        serializer.save(user=tenant)
 
 
 class ApiKeyDeleteView(generics.DestroyAPIView):
@@ -509,4 +517,5 @@ class ApiKeyDeleteView(generics.DestroyAPIView):
 
     def get_queryset(self):
         if getattr(self, 'swagger_fake_view', False): return ApiKey.objects.none()
-        return ApiKey.objects.filter(user=self.request.user)
+        tenant = getattr(self.request.user, 'active_tenant', self.request.user)
+        return ApiKey.objects.filter(user=tenant)

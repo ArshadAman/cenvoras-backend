@@ -10,7 +10,9 @@ from datetime import timedelta
 import requests
 from celery import shared_task
 from celery.exceptions import MaxRetriesExceededError
+from decimal import Decimal
 from django.conf import settings
+from django.db import transaction
 from django.utils import timezone
 from django.contrib.auth import get_user_model
 from integration.models import NotificationLog
@@ -411,34 +413,52 @@ Cenvora Team
             payment.save(update_fields=['raw_response', 'updated_at'])
             return {'status': 'ignored', 'reason': 'unverified_success'}
 
+    paid_amount_raw = verified_success_attempt.get('payment_amount')
+    paid_currency = str(verified_success_attempt.get('payment_currency') or '').strip().upper()
+    if paid_amount_raw is not None:
+        try:
+            if Decimal(str(paid_amount_raw)) != Decimal(str(payment.amount)):
+                logger.error("Webhook amount mismatch for order %s: got %s expected %s", order_id, paid_amount_raw, payment.amount)
+                return {'status': 'error', 'reason': 'amount_mismatch'}
+        except Exception:
+            return {'status': 'error', 'reason': 'invalid_amount'}
+    if paid_currency and paid_currency != str(payment.currency or 'INR').upper():
+        logger.error("Webhook currency mismatch for order %s: got %s expected %s", order_id, paid_currency, payment.currency)
+        return {'status': 'error', 'reason': 'currency_mismatch'}
+
     tenant = payment.tenant
     now = timezone.now()
     cycle_delta = timedelta(days=days_for_cycle(payment.billing_cycle))
-    subscription, _created = TenantSubscription.objects.get_or_create(
-        tenant=tenant,
-        defaults={
-            'plan': payment.plan,
-            'billing_cycle': payment.billing_cycle,
-            'status': SubscriptionStatus.ACTIVE,
-            'current_period_start': now,
-            'current_period_end': now + cycle_delta,
-            'cancel_at_period_end': False,
-        }
-    )
+    with transaction.atomic():
+        payment = SubscriptionPayment.objects.select_for_update().select_related('plan', 'tenant').get(pk=payment.pk)
+        if payment.status == SubscriptionPaymentStatus.SUCCESS:
+            return {'status': 'skipped', 'reason': 'already_success'}
 
-    payment.status = SubscriptionPaymentStatus.SUCCESS
-    payment.cf_payment_id = (
-        verified_success_attempt.get('cf_payment_id')
-        or verified_success_attempt.get('payment_id')
-        or payload.get('payment_id')
-        or payload.get('cf_payment_id')
-    )
-    payment.paid_at = now
-    payment.raw_response = {
-        'webhook_payload': payload,
-        'verified_success_attempt': verified_success_attempt,
-    }
-    payment.save(update_fields=['status', 'cf_payment_id', 'paid_at', 'raw_response', 'updated_at'])
+        subscription = TenantSubscription.objects.select_for_update().filter(tenant=tenant).first()
+        if subscription is None:
+            subscription = TenantSubscription.objects.create(
+                tenant=tenant,
+                plan=payment.plan,
+                billing_cycle=payment.billing_cycle,
+                status=SubscriptionStatus.ACTIVE,
+                current_period_start=now,
+                current_period_end=now + cycle_delta,
+                cancel_at_period_end=False,
+            )
+
+        payment.status = SubscriptionPaymentStatus.SUCCESS
+        payment.cf_payment_id = (
+            verified_success_attempt.get('cf_payment_id')
+            or verified_success_attempt.get('payment_id')
+            or payload.get('payment_id')
+            or payload.get('cf_payment_id')
+        )
+        payment.paid_at = now
+        payment.raw_response = {
+            'webhook_payload': payload,
+            'verified_success_attempt': verified_success_attempt,
+        }
+        payment.save(update_fields=['status', 'cf_payment_id', 'paid_at', 'raw_response', 'updated_at'])
     
     # Apply payment action
     active_until = subscription.current_period_end if subscription.current_period_end and subscription.current_period_end > now else None

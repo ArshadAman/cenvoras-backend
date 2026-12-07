@@ -44,17 +44,27 @@ class ManagerPermissionMiddleware:
         elif path.startswith('/api/billing/purchase-bills') or \
              path.startswith('/api/billing/vendors') or \
              path.startswith('/api/billing/vendor-products') or \
-             path.startswith('/api/billing/debit-notes'):
+             path.startswith('/api/billing/vendor-payments') or \
+             path.startswith('/api/billing/debit-notes') or \
+             path.startswith('/api/billing/gst-shield'):
             module = 'purchases'
         elif path.startswith('/api/inventory'):
             module = 'inventory'
         elif path.startswith('/api/ledger') or \
+             path.startswith('/api/audit') or \
              path.startswith('/api/billing/payments') or \
+             path.startswith('/api/billing/advances') or \
+             path.startswith('/api/billing/ca-portal') or \
+             path.startswith('/api/billing/archive') or \
+             path.startswith('/api/billing/tally') or \
+             path.startswith('/api/billing/rcm') or \
              path.startswith('/api/billing/gst') or \
              path.startswith('/api/billing/reports') or \
              path.startswith('/api/reports') or \
              path.startswith('/api/analytics'):
             module = 'financials'
+        elif path.startswith('/api/lead-ops'):
+            module = 'lead_ops'
 
         if module is None:
             return self.get_response(request)
@@ -68,10 +78,15 @@ class ManagerPermissionMiddleware:
             except Exception:
                 pass
 
-        if hasattr(request, 'user') and request.user.is_authenticated and getattr(request.user, 'role', '') != 'admin':
+        if hasattr(request, 'user') and request.user.is_authenticated and not (
+            getattr(request.user, 'role', '') == 'admin' and getattr(request.user, 'parent_id', None) is None
+        ):
             permissions = getattr(request.user, 'permissions', {}) or {}
             if not isinstance(permissions, dict):
                 permissions = {}
+
+            if module == 'lead_ops' and 'lead_ops' not in permissions:
+                return self.get_response(request)
 
             perm_level = _resolve_permission_level(permissions, module)
             if perm_level == 'none':

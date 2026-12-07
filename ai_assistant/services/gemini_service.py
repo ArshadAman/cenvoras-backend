@@ -1,6 +1,7 @@
 # ai_assistant/services/gemini_service.py
 import google.generativeai as genai
 from django.conf import settings
+import hashlib
 import json
 import time
 from datetime import datetime, timedelta
@@ -12,19 +13,22 @@ class GeminiService:
         self.model = genai.GenerativeModel('gemini-2.5-flash-lite')
         self.rate_limiter = RateLimiter()
     
-    def parse_command(self, user_input, context=None):
+    def parse_command(self, user_input, context=None, tenant_id=None):
         """Parse user command and extract intent + entities"""
+        scope_id = str(tenant_id or (context or {}).get('tenant_id') or 'global')
         
         # Check rate limits
-        if not self.rate_limiter.can_make_request():
+        if not self.rate_limiter.can_make_request(scope_id):
             return {
                 'error': 'Rate limit exceeded. Please try again in a minute.',
                 'intent': 'error',
                 'entities': {}
             }
         
-        # Create cache key
-        cache_key = f"command_parse_{hash(user_input + str(context))}"
+        # Create tenant-scoped deterministic cache key
+        raw_payload = f"{user_input}:{json.dumps(context or {}, sort_keys=True, default=str)}"
+        digest = hashlib.sha256(raw_payload.encode('utf-8')).hexdigest()
+        cache_key = f"tenant:{scope_id}:ai:cmd:{digest}"
         cached_result = cache.get(cache_key)
         if cached_result:
             return cached_result
@@ -33,7 +37,7 @@ class GeminiService:
         
         try:
             response = self.model.generate_content(prompt)
-            self.rate_limiter.record_request()
+            self.rate_limiter.record_request(scope_id)
             
             # Parse JSON response
             text = response.text.strip()
@@ -118,31 +122,33 @@ class GeminiService:
         """
 
 class RateLimiter:
-    def __init__(self):
-        self.requests_key = "gemini_requests_minute"
-        self.daily_key = "gemini_requests_daily"
+    def _keys(self, tenant_id='global'):
+        scope = str(tenant_id or 'global')
+        return f"tenant:{scope}:gemini_min", f"tenant:{scope}:gemini_daily"
     
-    def can_make_request(self):
+    def can_make_request(self, tenant_id='global'):
+        requests_key, daily_key = self._keys(tenant_id)
         # Check minute limit (15 requests)
-        minute_count = cache.get(self.requests_key, 0)
+        minute_count = cache.get(requests_key, 0)
         if minute_count >= 15:
             return False
         
         # Check daily limit (1500 requests)
-        daily_count = cache.get(self.daily_key, 0)
+        daily_count = cache.get(daily_key, 0)
         if daily_count >= 1500:
             return False
         
         return True
     
-    def record_request(self):
+    def record_request(self, tenant_id='global'):
+        requests_key, daily_key = self._keys(tenant_id)
         # Increment minute counter
-        minute_count = cache.get(self.requests_key, 0)
-        cache.set(self.requests_key, minute_count + 1, timeout=60)
+        minute_count = cache.get(requests_key, 0)
+        cache.set(requests_key, minute_count + 1, timeout=60)
         
         # Increment daily counter
-        daily_count = cache.get(self.daily_key, 0)
-        cache.set(self.daily_key, daily_count + 1, timeout=86400)
+        daily_count = cache.get(daily_key, 0)
+        cache.set(daily_key, daily_count + 1, timeout=86400)
 
 # Initialize global service
 gemini_service = GeminiService()

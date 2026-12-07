@@ -133,6 +133,7 @@ class LeadCampaignSerializer(serializers.ModelSerializer):
     calls_done = serializers.SerializerMethodField()
     total_call_attempts = serializers.SerializerMethodField()
     approvals_done = serializers.SerializerMethodField()
+    completed_leads_count = serializers.SerializerMethodField()
     total_leads = serializers.SerializerMethodField()
     stage_templates = CampaignStageTemplateSerializer(many=True, read_only=True)
 
@@ -142,7 +143,7 @@ class LeadCampaignSerializer(serializers.ModelSerializer):
             'id', 'tenant', 'group', 'group_name', 'name', 'description', 'status',
             'target_cold_calls', 'target_approvals', 'start_date', 'end_date',
             'created_by', 'updated_by', 'locked_by_manager',
-            'calls_done', 'total_call_attempts', 'approvals_done', 'total_leads',
+            'calls_done', 'total_call_attempts', 'approvals_done', 'completed_leads_count', 'total_leads',
             'stage_templates', 'created_at', 'updated_at',
         ]
         read_only_fields = ['id', 'tenant', 'created_by', 'updated_by', 'created_at', 'updated_at']
@@ -163,6 +164,9 @@ class LeadCampaignSerializer(serializers.ModelSerializer):
 
     def get_approvals_done(self, obj):
         return obj.leads.filter(status__in=['approved', 'in_stages', 'completed']).count()
+
+    def get_completed_leads_count(self, obj):
+        return obj.leads.filter(status='completed').count()
 
     def get_total_leads(self, obj):
         return obj.leads.count()

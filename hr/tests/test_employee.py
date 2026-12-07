@@ -216,6 +216,88 @@ class EmployeeAPITests(APITestCase):
         res_delete = self.client.delete(detail_url)
         self.assertEqual(res_delete.status_code, status.HTTP_404_NOT_FOUND)
 
+    def test_employee_email_update_syncs_linked_portal_account(self):
+        old_email = 'employee.old@example.com'
+        portal_user = User.objects.create_user(
+            username=f'{self.tenant1.id}:{old_email}',
+            email=old_email,
+            password='testpass',
+            parent=self.tenant1,
+            role='employee',
+        )
+        employee = Employee.objects.create(
+            tenant=self.tenant1,
+            full_name='Portal Employee',
+            date_of_birth=datetime.date(1990, 1, 1),
+            date_of_joining=datetime.date(2023, 1, 1),
+            gender='F',
+            employment_type='full_time',
+            department=self.dept_t1,
+            designation=self.desig_t1,
+            work_state='Maharashtra',
+            personal_email=old_email,
+            user=portal_user,
+        )
+        self.client.force_authenticate(user=self.tenant1)
+
+        response = self.client.patch(
+            reverse('employee-detail', args=[employee.id]),
+            {'personal_email': 'employee.new@example.com'},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        employee.refresh_from_db()
+        portal_user.refresh_from_db()
+        self.assertEqual(employee.personal_email, 'employee.new@example.com')
+        self.assertEqual(portal_user.email, 'employee.new@example.com')
+        self.assertEqual(portal_user.username, f'{self.tenant1.id}:employee.new@example.com')
+
+    def test_employee_email_update_rejects_tenant_username_collision_without_partial_save(self):
+        old_email = 'employee.collision-old@example.com'
+        portal_user = User.objects.create_user(
+            username=f'{self.tenant1.id}:{old_email}',
+            email=old_email,
+            password='testpass',
+            parent=self.tenant1,
+            role='employee',
+        )
+        employee = Employee.objects.create(
+            tenant=self.tenant1,
+            full_name='Portal Employee',
+            date_of_birth=datetime.date(1990, 1, 1),
+            date_of_joining=datetime.date(2023, 1, 1),
+            gender='F',
+            employment_type='full_time',
+            department=self.dept_t1,
+            designation=self.desig_t1,
+            work_state='Maharashtra',
+            personal_email=old_email,
+            user=portal_user,
+        )
+        User.objects.create_user(
+            username=f'{self.tenant1.id}:employee.new@example.com',
+            email='different.address@example.com',
+            password='testpass',
+            parent=self.tenant1,
+            role='employee',
+        )
+        self.client.force_authenticate(user=self.tenant1)
+
+        response = self.client.patch(
+            reverse('employee-detail', args=[employee.id]),
+            {'personal_email': 'employee.new@example.com'},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('personal_email', response.data)
+        employee.refresh_from_db()
+        portal_user.refresh_from_db()
+        self.assertEqual(employee.personal_email, old_email)
+        self.assertEqual(portal_user.email, old_email)
+        self.assertEqual(portal_user.username, f'{self.tenant1.id}:{old_email}')
+
     def test_employee_validations_dob_phone_bank(self):
         """Test mandatory phone, age >= 13, and bank details."""
         self.client.force_authenticate(user=self.tenant1)

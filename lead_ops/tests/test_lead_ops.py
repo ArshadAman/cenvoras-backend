@@ -5,6 +5,7 @@ from unittest.mock import patch
 import openpyxl
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.urls import reverse
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
 
@@ -300,6 +301,115 @@ class LeadOpsTests(APITestCase):
         # Coordinator cannot toggle lock
         res_coord_lock = self.client.post(reverse('lead-ops-lead-toggle-lock', args=[lead.id]), {}, format='json')
         self.assertEqual(res_coord_lock.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_completed_lead_count_and_paginated_metric_filters_across_campaigns(self):
+        group = EmployeeGroup.objects.create(
+            tenant=self.tenant1,
+            department=self.dept_sales,
+            name='Metric Team',
+            manager=self.manager1,
+            coordinator=self.emp1,
+        )
+        group.members.add(self.emp1)
+        campaign_one = LeadCampaign.objects.create(
+            tenant=self.tenant1,
+            group=group,
+            name='Metric Campaign One',
+        )
+        campaign_two = LeadCampaign.objects.create(
+            tenant=self.tenant1,
+            group=group,
+            name='Metric Campaign Two',
+        )
+        campaign_outside_scope = LeadCampaign.objects.create(
+            tenant=self.tenant1,
+            group=group,
+            name='Outside Selected Campaigns',
+        )
+
+        completed_called = Lead.objects.create(
+            tenant=self.tenant1,
+            campaign=campaign_one,
+            name='Completed Called',
+            status='completed',
+            called_at=timezone.now(),
+        )
+        Lead.objects.create(
+            tenant=self.tenant1,
+            campaign=campaign_one,
+            name='Approved',
+            status='approved',
+        )
+        Lead.objects.create(
+            tenant=self.tenant1,
+            campaign=campaign_two,
+            name='In Stages Called',
+            status='in_stages',
+            called_at=timezone.now(),
+        )
+        Lead.objects.create(
+            tenant=self.tenant1,
+            campaign=campaign_two,
+            name='Completed Not Called',
+            status='completed',
+        )
+        Lead.objects.create(
+            tenant=self.tenant1,
+            campaign=campaign_two,
+            name='Dropped Called',
+            status='dropped',
+            called_at=timezone.now(),
+        )
+        Lead.objects.create(
+            tenant=self.tenant1,
+            campaign=campaign_outside_scope,
+            name='Outside Scope Completed',
+            status='completed',
+        )
+
+        self.client.force_authenticate(user=self.manager1)
+        campaign_response = self.client.get(
+            reverse('lead-ops-campaign-detail', args=[campaign_one.id])
+        )
+        self.assertEqual(campaign_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(campaign_response.data['completed_leads_count'], 1)
+
+        campaign_ids = f'{campaign_one.id},{campaign_two.id}'
+        leads_url = reverse('lead-ops-lead-list')
+
+        closed_response = self.client.get(
+            leads_url,
+            {'campaign_ids': campaign_ids, 'metric': 'closed', 'page_size': 1},
+        )
+        self.assertEqual(closed_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(closed_response.data['count'], 2)
+        self.assertEqual(closed_response.data['total_pages'], 2)
+        self.assertEqual(closed_response.data['results'][0]['status'], 'completed')
+
+        called_response = self.client.get(
+            leads_url,
+            {'campaign_ids': campaign_ids, 'metric': 'called'},
+        )
+        self.assertEqual(called_response.data['count'], 3)
+
+        approved_response = self.client.get(
+            leads_url,
+            {'campaign_ids': campaign_ids, 'metric': 'approved'},
+        )
+        self.assertEqual(approved_response.data['count'], 4)
+
+        total_response = self.client.get(
+            leads_url,
+            {'campaign_ids': campaign_ids, 'metric': 'total'},
+        )
+        self.assertEqual(total_response.data['count'], 5)
+
+        invalid_response = self.client.get(
+            leads_url,
+            {'campaign_ids': 'not-a-campaign-id', 'metric': 'closed'},
+        )
+        self.assertEqual(invalid_response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('campaign_ids', invalid_response.data)
 
     def test_excel_and_csv_import_and_auto_distribute(self):
         group = EmployeeGroup.objects.create(

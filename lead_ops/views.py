@@ -1,4 +1,4 @@
-from django.db.models import Q
+from django.db.models import Count, Q
 from django.http import HttpResponse
 from django.utils import timezone
 from rest_framework import permissions, status, viewsets
@@ -42,6 +42,7 @@ from lead_ops.services.activity_log import (
 from lead_ops.services.distribution_service import (
     auto_distribute_leads,
     get_eligible_active_employees,
+    manual_distribute_leads,
 )
 from lead_ops.services.import_service import (
     commit_import,
@@ -335,6 +336,168 @@ class LeadCampaignViewSet(viewsets.ModelViewSet):
         ).filter(Q(campaign=campaign) | Q(campaign__isnull=True)).select_related('actor')[:100]
         return Response(GroupActivityLogSerializer(logs, many=True).data)
 
+    @action(detail=True, methods=['get'], url_path='caller-stats')
+    def caller_stats(self, request, pk=None):
+        campaign = self.get_object()
+        eligible_members = get_eligible_active_employees(campaign.group)
+        member_map = {str(emp.id): emp for emp in eligible_members}
+
+        lead_rows = (
+            Lead.objects.filter(campaign=campaign, assigned_caller__isnull=False)
+            .values('assigned_caller_id', 'assigned_caller__full_name', 'assigned_caller__employee_code')
+            .annotate(
+                assigned_count=Count('id'),
+                leads_called=Count('id', filter=Q(called_at__isnull=False) | ~Q(latest_call_outcome='')),
+                remaining_not_called=Count('id', filter=Q(called_at__isnull=True, latest_call_outcome='')),
+                qualified_or_pending=Count(
+                    'id',
+                    filter=Q(status__in=['pending_approval', 'approved', 'in_stages', 'completed']),
+                ),
+                callbacks_count=Count('id', filter=Q(latest_call_outcome='callback')),
+            )
+        )
+        lead_stats_by_emp = {}
+        for row in lead_rows:
+            emp_id = str(row['assigned_caller_id'])
+            lead_stats_by_emp[emp_id] = row
+            if emp_id not in member_map:
+                member_map[emp_id] = {
+                    'id': emp_id,
+                    'full_name': row['assigned_caller__full_name'] or 'Unknown',
+                    'employee_code': row['assigned_caller__employee_code'] or '',
+                }
+
+        call_log_rows = (
+            LeadCallLog.objects.filter(lead__campaign=campaign, caller__isnull=False)
+            .values('caller_id', 'caller__full_name', 'caller__employee_code')
+            .annotate(total_calls_logged=Count('id'))
+        )
+        calls_by_emp = {}
+        for row in call_log_rows:
+            emp_id = str(row['caller_id'])
+            calls_by_emp[emp_id] = row['total_calls_logged']
+            if emp_id not in member_map:
+                member_map[emp_id] = {
+                    'id': emp_id,
+                    'full_name': row['caller__full_name'] or 'Unknown',
+                    'employee_code': row['caller__employee_code'] or '',
+                }
+
+        callers = []
+        for emp_id, member in member_map.items():
+            full_name = member.full_name if hasattr(member, 'full_name') else member['full_name']
+            emp_code = member.employee_code if hasattr(member, 'employee_code') else member['employee_code']
+            stats = lead_stats_by_emp.get(emp_id, {})
+            callers.append({
+                'employee_id': emp_id,
+                'full_name': full_name,
+                'employee_code': emp_code,
+                'assigned_count': stats.get('assigned_count', 0),
+                'leads_called': stats.get('leads_called', 0),
+                'total_calls_logged': calls_by_emp.get(emp_id, 0),
+                'remaining_not_called': stats.get('remaining_not_called', 0),
+                'qualified_or_pending': stats.get('qualified_or_pending', 0),
+                'callbacks_count': stats.get('callbacks_count', 0),
+            })
+
+        unassigned_cold_call_count = Lead.objects.filter(
+            campaign=campaign,
+            assigned_caller__isnull=True,
+            status__in=['new', 'cold_call_assigned', 'called'],
+        ).count()
+        unassigned_total_count = Lead.objects.filter(
+            campaign=campaign,
+            assigned_caller__isnull=True,
+        ).count()
+
+        current_emp = get_employee_for_user(request.user)
+        can_distribute = is_group_manager(request.user, campaign.group) or is_group_coordinator(
+            request.user, campaign.group
+        )
+
+        return Response({
+            'campaign_id': str(campaign.id),
+            'current_employee_id': str(current_emp.id) if current_emp else None,
+            'can_distribute': can_distribute,
+            'unassigned_count': unassigned_total_count,
+            'unassigned_cold_call_count': unassigned_cold_call_count,
+            'callers': callers,
+        })
+
+    @action(detail=True, methods=['post'], url_path='manual-distribute')
+    def manual_distribute(self, request, pk=None):
+        campaign = self.get_object()
+        is_mgr = is_group_manager(request.user, campaign.group)
+        if not (is_mgr or is_group_coordinator(request.user, campaign.group)):
+            return Response(
+                {'error': 'Only Manager or Coordinator can distribute leads manually.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        lead_ids = request.data.get('lead_ids') or []
+        source = request.data.get('source', 'unassigned')
+        raw_allocations = request.data.get('allocations')
+        single_employee_id = request.data.get('employee_id')
+
+        if not raw_allocations and single_employee_id:
+            raw_allocations = [{'employee_id': single_employee_id, 'count': None}]
+        if not raw_allocations or not isinstance(raw_allocations, list):
+            return Response(
+                {'error': 'Provide allocations or employee_id.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        tenant = get_active_tenant(request.user)
+        allocations = []
+        for item in raw_allocations:
+            emp_id = item.get('employee_id')
+            if not emp_id:
+                continue
+            emp = Employee.objects.filter(id=emp_id, tenant=tenant, status='active', user__isnull=False).first()
+            if not emp:
+                return Response(
+                    {'error': 'Target employee must be active and have a portal login.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            count = item.get('count')
+            if count is not None:
+                try:
+                    count = int(count)
+                except (TypeError, ValueError):
+                    return Response({'error': 'Allocation count must be an integer.'}, status=status.HTTP_400_BAD_REQUEST)
+                if count <= 0:
+                    continue
+            allocations.append({'employee': emp, 'count': count})
+
+        if not allocations:
+            return Response(
+                {'error': 'Specify at least one employee with a positive lead count.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        leads_qs = Lead.objects.filter(campaign=campaign).order_by('created_at', 'id')
+        if lead_ids:
+            leads_qs = leads_qs.filter(id__in=lead_ids)
+            leads = list(leads_qs)
+            if not is_mgr:
+                locked = [lead.name for lead in leads if lead.locked_by_manager]
+                if locked:
+                    return Response(
+                        {'error': f'Lead "{locked[0]}" is locked by the Group Manager.'},
+                        status=status.HTTP_403_FORBIDDEN,
+                    )
+        else:
+            if source == 'all_cold_call':
+                leads_qs = leads_qs.filter(status__in=['new', 'cold_call_assigned', 'called'])
+            else:
+                leads_qs = leads_qs.filter(status__in=['new', 'cold_call_assigned'], assigned_caller__isnull=True)
+            if not is_mgr:
+                leads_qs = leads_qs.filter(locked_by_manager=False)
+            leads = list(leads_qs)
+
+        result = manual_distribute_leads(campaign, leads, allocations, request.user)
+        return Response(result)
+
 
 class LeadViewSet(viewsets.ModelViewSet):
     serializer_class = LeadSerializer
@@ -372,7 +535,9 @@ class LeadViewSet(viewsets.ModelViewSet):
                 | Q(company__icontains=search)
             )
         caller_id = self.request.query_params.get('assigned_caller')
-        if caller_id:
+        if caller_id == 'unassigned':
+            qs = qs.filter(assigned_caller__isnull=True)
+        elif caller_id:
             qs = qs.filter(assigned_caller_id=caller_id)
         closer_id = self.request.query_params.get('assigned_closer')
         if closer_id:
@@ -434,18 +599,21 @@ class LeadViewSet(viewsets.ModelViewSet):
     def bulk_assign(self, request):
         lead_ids = request.data.get('lead_ids', [])
         employee_id = request.data.get('employee_id')
+        unassign = bool(request.data.get('unassign')) or employee_id == 'unassigned' or employee_id is None or employee_id == ''
         assign_role = request.data.get('role', 'caller')
-        if not lead_ids or not employee_id:
+        if not lead_ids or (not unassign and not employee_id):
             return Response({'error': 'lead_ids and employee_id are required.'}, status=status.HTTP_400_BAD_REQUEST)
 
         leads = list(self.get_queryset().filter(id__in=lead_ids))
         if not leads:
             return Response({'error': 'No matching leads found.'}, status=status.HTTP_404_NOT_FOUND)
 
-        tenant = get_active_tenant(request.user)
-        emp = Employee.objects.filter(id=employee_id, tenant=tenant, status='active', user__isnull=False).first()
-        if not emp:
-            return Response({'error': 'Target employee must be active and have a portal login.'}, status=status.HTTP_400_BAD_REQUEST)
+        emp = None
+        if not unassign:
+            tenant = get_active_tenant(request.user)
+            emp = Employee.objects.filter(id=employee_id, tenant=tenant, status='active', user__isnull=False).first()
+            if not emp:
+                return Response({'error': 'Target employee must be active and have a portal login.'}, status=status.HTTP_400_BAD_REQUEST)
 
         target_field = 'assigned_closer' if assign_role == 'closer' else 'assigned_caller'
         for lead in leads:
@@ -458,8 +626,11 @@ class LeadViewSet(viewsets.ModelViewSet):
 
         for lead in leads:
             setattr(lead, target_field, emp)
-            if target_field == 'assigned_caller' and lead.status == 'new':
-                lead.status = 'cold_call_assigned'
+            if target_field == 'assigned_caller':
+                if unassign and lead.status == 'cold_call_assigned' and not lead.called_at:
+                    lead.status = 'new'
+                elif not unassign and lead.status == 'new':
+                    lead.status = 'cold_call_assigned'
             lead.updated_by = request.user
             lead.save(update_fields=[target_field, 'status', 'updated_by', 'updated_at'])
 
@@ -469,9 +640,14 @@ class LeadViewSet(viewsets.ModelViewSet):
             actor=request.user,
             action='lead_assigned',
             campaign=first_campaign,
-            details={'mode': 'bulk_assign', 'target_field': target_field, 'employee_id': str(emp.id), 'count': len(leads)},
+            details={
+                'mode': 'unassign' if unassign else 'bulk_assign',
+                'target_field': target_field,
+                'employee_id': str(emp.id) if emp else None,
+                'count': len(leads),
+            },
         )
-        return Response({'assigned_count': len(leads), 'employee_id': str(emp.id)})
+        return Response({'assigned_count': len(leads), 'employee_id': str(emp.id) if emp else None})
 
     @action(detail=False, methods=['post'], url_path='auto-distribute')
     def auto_distribute(self, request):

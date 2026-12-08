@@ -312,9 +312,12 @@ def get_entitlements(user: User) -> dict[str, Any]:
                 'enabled': can_use_feature(user, feature_code),
             }
 
+        surface_flags = get_tenant_entitlements(user)
         return {
             'tenant_id': str(tenant.id),
             'is_vip': vip,
+            'has_erp': surface_flags['has_erp'],
+            'has_crm': surface_flags['has_crm'],
             'plan': {
                 'code': plan_code,
                 'name': 'VIP Access' if vip else (getattr(plan, 'name', None) if plan else ('Starter' if plan_code == 'starter' else plan_code.title())),

@@ -1,4 +1,7 @@
+from datetime import timedelta
 import uuid
+
+from django.utils.dateparse import parse_datetime
 
 from django.db.models import Count, Q
 from django.http import HttpResponse
@@ -753,6 +756,42 @@ class LeadViewSet(viewsets.ModelViewSet):
             lead=lead,
             details={'outcome': outcome, 'call_log_id': str(call_log.id)},
         )
+
+        if outcome == 'callback':
+            from crm.models import ActivityLog as CrmActivityLog, Task as CrmTask
+            raw_cb = request.data.get('callback_at')
+            due_at = parse_datetime(str(raw_cb)) if raw_cb else None
+            if due_at is not None and timezone.is_naive(due_at):
+                due_at = timezone.make_aware(due_at, timezone.get_current_timezone())
+            if due_at is None:
+                due_at = timezone.now() + timedelta(hours=24)
+
+            cb_task = CrmTask.objects.create(
+                tenant=lead.tenant,
+                title=f"Callback: {lead.name or lead.phone}"[:200],
+                description=notes or f"Scheduled callback from campaign {lead.campaign.name}",
+                task_type='callback',
+                due_at=due_at,
+                priority='high',
+                status='pending',
+                assigned_to=request.user,
+                assigned_employee=caller_emp or lead.assigned_caller,
+                lead=lead,
+                source_call_log=call_log,
+            )
+            CrmActivityLog.objects.create(
+                tenant=lead.tenant,
+                actor=request.user,
+                activity_type='task',
+                subject=f"Auto-scheduled callback task for {lead.name or lead.phone}",
+                body=notes,
+                lead=lead,
+                metadata={
+                    'call_log_id': str(call_log.id),
+                    'task_id': str(cb_task.id),
+                    'outcome': 'callback',
+                },
+            )
         lead = Lead.objects.select_related(
             'campaign', 'campaign__group', 'assigned_caller', 'assigned_closer', 'called_by'
         ).prefetch_related('call_logs', 'stages').get(pk=lead.pk)

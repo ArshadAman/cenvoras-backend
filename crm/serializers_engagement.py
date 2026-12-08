@@ -38,6 +38,10 @@ class TaskSerializer(serializers.ModelSerializer):
     account_name = serializers.CharField(source='account.name', read_only=True, default='')
     contact_name = serializers.SerializerMethodField()
     lead_name = serializers.CharField(source='lead.name', read_only=True, default='')
+    lead_phone = serializers.CharField(source='lead.phone', read_only=True, default='')
+    campaign_id = serializers.UUIDField(source='lead.campaign_id', read_only=True, default=None)
+    campaign_name = serializers.CharField(source='lead.campaign.name', read_only=True, default='')
+    assigned_employee_name = serializers.CharField(source='assigned_employee.full_name', read_only=True, default='')
 
     class Meta:
         model = Task
@@ -52,8 +56,13 @@ class TaskSerializer(serializers.ModelSerializer):
             'assigned_to',
             'assigned_to_name',
             'assigned_employee',
+            'assigned_employee_name',
             'lead',
             'lead_name',
+            'lead_phone',
+            'campaign_id',
+            'campaign_name',
+            'source_call_log',
             'contact',
             'contact_name',
             'account',

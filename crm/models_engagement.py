@@ -16,6 +16,7 @@ class Task(models.Model):
 
     TYPE_CHOICES = [
         ('call', 'Call'),
+        ('callback', 'Callback'),
         ('meeting', 'Meeting'),
         ('site_visit', 'Site Visit'),
         ('follow_up', 'Follow-up'),
@@ -65,6 +66,13 @@ class Task(models.Model):
     lead = models.ForeignKey(
         'lead_ops.Lead',
         on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name='crm_tasks',
+    )
+    source_call_log = models.ForeignKey(
+        'lead_ops.LeadCallLog',
+        on_delete=models.SET_NULL,
         null=True,
         blank=True,
         related_name='crm_tasks',

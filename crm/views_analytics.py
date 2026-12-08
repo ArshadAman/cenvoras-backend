@@ -81,6 +81,12 @@ class CRMSmartDashboardAPIView(APIView):
             call_dispositions = list(
                 call_qs.values('outcome').annotate(count=Count('id')).order_by('-count')
             )
+            lead_qs = Lead.objects.filter(campaign__group__tenant=tenant).exclude(latest_call_outcome='')
+            if cutoff:
+                lead_qs = lead_qs.filter(called_at__gte=cutoff)
+            unique_lead_dispositions = list(
+                lead_qs.values('latest_call_outcome').annotate(count=Count('id')).order_by('-count')
+            )
 
             quote_agg = AgencyQuote.objects.filter(tenant=tenant).aggregate(
                 total_quotes=Count('id'),
@@ -122,6 +128,37 @@ class CRMSmartDashboardAPIView(APIView):
                     for s in source_roi
                 ],
                 'call_dispositions': call_dispositions,
+                'unique_lead_dispositions': [
+                    {'outcome': row['latest_call_outcome'], 'count': row['count']}
+                    for row in unique_lead_dispositions
+                ],
+                'metric_definitions': {
+                    'open_pipeline': {
+                        'numerator': 'SUM(value) of open deals in selected window',
+                        'denominator': 'Open deal count in selected window',
+                        'rule': 'Excludes won, lost, and soft-deleted deals.',
+                    },
+                    'weighted_pipeline': {
+                        'numerator': 'SUM(stage_value * stage.win_probability / 100)',
+                        'denominator': 'Open pipeline value',
+                        'rule': 'Weighted by each open deal stage win_probability.',
+                    },
+                    'win_rate_pct': {
+                        'numerator': 'Won deals count',
+                        'denominator': 'Won + Lost deals count',
+                        'rule': 'Closed deals only; open deals are excluded from denominator.',
+                    },
+                    'call_dispositions': {
+                        'numerator': 'Total LeadCallLog dial attempts per outcome',
+                        'denominator': 'All logged calls in selected window',
+                        'rule': 'Counts every call attempt; see unique_lead_dispositions for unique leads.',
+                    },
+                    'unique_lead_dispositions': {
+                        'numerator': 'Unique leads by latest_call_outcome',
+                        'denominator': 'Unique called leads in selected window',
+                        'rule': 'Each lead counted once under its latest call outcome.',
+                    },
+                },
                 'agency_billing': {
                     'total_quotes': quote_agg['total_quotes'],
                     'accepted_quotes': quote_agg['accepted_quotes'],

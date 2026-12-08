@@ -11,6 +11,7 @@ from crm.views_billing import (
     PublicQuoteRespondAPIView,
 )
 from crm.views_core import AccountViewSet, ContactViewSet, CustomFieldDefinitionViewSet
+from crm.views_engagement import ActivityLogViewSet, TaskViewSet
 from crm.views_onboarding import ApplyIndustryTemplateAPIView, CRMSettingsAPIView
 from crm.views_pipeline import ConvertLeadAPIView, DealViewSet, PipelineViewSet
 
@@ -30,6 +31,8 @@ router.register(r'pipelines', PipelineViewSet, basename='crm-pipelines')
 router.register(r'deals', DealViewSet, basename='crm-deals')
 router.register(r'quotes', AgencyQuoteViewSet, basename='crm-quotes')
 router.register(r'invoices', AgencyInvoiceViewSet, basename='crm-invoices')
+router.register(r'activities', ActivityLogViewSet, basename='crm-activities')
+router.register(r'tasks', TaskViewSet, basename='crm-tasks')
 
 urlpatterns = [
     path('health/', crm_health, name='crm-health'),

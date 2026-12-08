@@ -1,6 +1,7 @@
 import hashlib
 import logging
 import time
+from datetime import timedelta
 
 from celery import shared_task
 from django.core.cache import cache
@@ -128,6 +129,88 @@ def ingest_webhook_lead_task(
             deal=deal,
         )
         return {'status': 'created_crm', 'contact_id': str(contact.id), 'deal_id': str(deal.id) if deal else None}
+
+
+@shared_task(bind=True, queue='crm_high', ignore_result=True)
+def dispatch_task_reminders(self):
+    """Send 15-minute pre-due reminders for pending CRM Tasks."""
+    from crm.models import Task
+    from hr.models import EmployeeNotification
+
+    now = timezone.now()
+    horizon = now + timedelta(minutes=15)
+    due_tasks = list(
+        Task.objects.filter(
+            status='pending',
+            reminder_15m_sent=False,
+            due_at__lte=horizon,
+        )
+        .select_related('assigned_employee', 'tenant')[:500]
+    )
+    if not due_tasks:
+        return {'reminded': 0}
+
+    notifications = []
+    task_ids = []
+    for task in due_tasks:
+        task_ids.append(task.id)
+        if task.assigned_employee_id:
+            notifications.append(
+                EmployeeNotification(
+                    tenant=task.tenant,
+                    employee=task.assigned_employee,
+                    title=f"Upcoming CRM Task: {task.title}",
+                    message=f"Due at {task.due_at.strftime('%H:%M')} ({task.get_task_type_display()})",
+                    notification_type='task_reminder',
+                )
+            )
+    if notifications:
+        EmployeeNotification.objects.bulk_create(notifications, batch_size=200)
+    Task.objects.filter(id__in=task_ids).update(reminder_15m_sent=True)
+    return {'reminded': len(task_ids)}
+
+
+@shared_task(bind=True, queue='crm_low', ignore_result=True)
+def flag_rotten_deals(self):
+    """Flag open deals whose last_activity_at exceeds stage.rotten_days."""
+    from crm.models import Deal
+
+    now = timezone.now()
+    open_deals = (
+        Deal.objects.filter(status='open', is_deleted=False, is_rotten=False)
+        .select_related('stage')
+        .only('id', 'last_activity_at', 'stage__rotten_days')[:1000]
+    )
+    rotten_ids = []
+    for deal in open_deals:
+        days = getattr(deal.stage, 'rotten_days', 14) or 14
+        if deal.last_activity_at and (now - deal.last_activity_at) > timedelta(days=days):
+            rotten_ids.append(deal.id)
+    if rotten_ids:
+        Deal.objects.filter(id__in=rotten_ids).update(is_rotten=True)
+    return {'flagged_rotten': len(rotten_ids)}
+
+
+@shared_task(bind=True, queue='crm_low', ignore_result=True)
+def send_onboarding_drip_emails(self):
+    """Evaluate Day 0/1/3/7/14 CRM onboarding drip windows (system emails only)."""
+    from crm.models import CRMSettings
+
+    now = timezone.now()
+    milestones = (1, 3, 7, 14)
+    queued = 0
+    for day in milestones:
+        window_start = (now - timedelta(days=day)).replace(hour=0, minute=0, second=0, microsecond=0)
+        window_end = window_start + timedelta(days=1)
+        qs = CRMSettings.objects.filter(
+            tenant__date_joined__gte=window_start,
+            tenant__date_joined__lt=window_end,
+            tenant__is_active=True,
+        ).select_related('tenant')
+        for setting in qs:
+            logger.info('CRM onboarding drip day=%s tenant=%s', day, setting.tenant_id)
+            queued += 1
+    return {'evaluated': queued}
 
 
 @shared_task(

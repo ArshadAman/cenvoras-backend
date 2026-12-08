@@ -56,6 +56,18 @@ app.conf.beat_schedule = {
         # Run every 5 minutes to heal missed/delayed success webhooks.
         'schedule': crontab(minute='*/5'),
     },
+    'crm-task-15m-reminders': {
+        'task': 'crm.tasks.dispatch_task_reminders',
+        'schedule': crontab(minute='*/5'),
+    },
+    'crm-flag-rotten-deals': {
+        'task': 'crm.tasks.flag_rotten_deals',
+        'schedule': crontab(minute=0),
+    },
+    'crm-onboarding-drip': {
+        'task': 'crm.tasks.send_onboarding_drip_emails',
+        'schedule': crontab(minute=30, hour=9),
+    },
 }
 
 

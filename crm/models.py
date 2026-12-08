@@ -1,1 +1,10 @@
-# CRM models will be added in T0.3, T0.4, and T0.5.
+from .models_core import (  # noqa: F401
+    Account,
+    CRMSettings,
+    Contact,
+    CustomFieldDefinition,
+    Deal,
+    Pipeline,
+    PipelineStage,
+    normalize_phone,
+)

@@ -1,18 +1,38 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from urllib.parse import quote
 from uuid import UUID
 
 from django.db.models import Q
+from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
+from rest_framework.views import APIView
 
-from crm.models import ActivityLog, Deal, Task
-from crm.permissions import IsCRMTenantMember
-from crm.serializers_engagement import ActivityLogSerializer, TaskSerializer
+from crm.models import (
+    ActivityLog,
+    CallScript,
+    Contact,
+    Deal,
+    MessageTemplate,
+    Task,
+)
+from crm.permissions import IsCRMManagerOrAdmin, IsCRMTenantMember
+from crm.serializers_engagement import (
+    ActivityLogSerializer,
+    CallScriptSerializer,
+    LogOutreachSerializer,
+    MessageTemplateSerializer,
+    TaskSerializer,
+    TemplateRenderPreviewSerializer,
+)
+from crm.tasks import send_crm_whatsapp_task
+from crm.template_utils import render_template_text
+from lead_ops.models import Lead
 from lead_ops.permissions import get_active_tenant
 
 
@@ -170,3 +190,131 @@ class TaskViewSet(viewsets.ModelViewSet):
                     is_rotten=False,
                 )
         return Response(TaskSerializer(task).data, status=status.HTTP_200_OK)
+
+
+class CallScriptViewSet(viewsets.ModelViewSet):
+    serializer_class = CallScriptSerializer
+    permission_classes = [IsCRMManagerOrAdmin]
+
+    def get_queryset(self):
+        tenant = get_active_tenant(self.request.user)
+        qs = CallScript.objects.filter(tenant=tenant).select_related('campaign')
+        if self.request.query_params.get('campaign'):
+            qs = qs.filter(campaign_id=self.request.query_params['campaign'])
+        return qs
+
+    def perform_create(self, serializer):
+        tenant = get_active_tenant(self.request.user)
+        serializer.save(tenant=tenant)
+
+
+class MessageTemplateViewSet(viewsets.ModelViewSet):
+    serializer_class = MessageTemplateSerializer
+    permission_classes = [IsCRMTenantMember]
+
+    def get_queryset(self):
+        tenant = get_active_tenant(self.request.user)
+        qs = MessageTemplate.objects.filter(tenant=tenant)
+        if self.request.query_params.get('channel'):
+            qs = qs.filter(channel=self.request.query_params['channel'])
+        return qs
+
+    def perform_create(self, serializer):
+        tenant = get_active_tenant(self.request.user)
+        serializer.save(tenant=tenant)
+
+    @action(detail=True, methods=['post'], url_path='render-preview')
+    def render_preview(self, request, pk=None):
+        template = self.get_object()
+        ser = TemplateRenderPreviewSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        tenant = get_active_tenant(request.user)
+
+        contact = None
+        deal = None
+        lead = None
+        if ser.validated_data.get('contact_id'):
+            contact = get_object_or_404(Contact, id=ser.validated_data['contact_id'], tenant=tenant, is_deleted=False)
+        if ser.validated_data.get('deal_id'):
+            deal = get_object_or_404(Deal.objects.select_related('primary_contact'), id=ser.validated_data['deal_id'], tenant=tenant, is_deleted=False)
+            contact = contact or deal.primary_contact
+        if ser.validated_data.get('lead_id'):
+            lead = get_object_or_404(Lead, id=ser.validated_data['lead_id'], campaign__group__tenant=tenant)
+
+        context = {
+            'tenant': {'business_name': getattr(tenant, 'business_name', None) or tenant.username},
+            'owner': {'name': request.user.get_full_name() or request.user.username},
+            'contact': {
+                'first_name': getattr(contact, 'first_name', '') if contact else '',
+                'last_name': getattr(contact, 'last_name', '') if contact else '',
+                'email': getattr(contact, 'email', '') if contact else '',
+                'phone': getattr(contact, 'phone', '') if contact else '',
+            },
+            'deal': {
+                'title': getattr(deal, 'title', '') if deal else '',
+                'value': str(getattr(deal, 'value', '')) if deal else '',
+            },
+            'lead': {
+                'name': getattr(lead, 'name', '') if lead else '',
+                'company': getattr(lead, 'company', '') if lead else '',
+            },
+        }
+        subject = render_template_text(template.subject, context)
+        body = render_template_text(template.body, context)
+
+        email = (contact.email if contact else '') or (lead.email if lead else '')
+        phone = (contact.whatsapp_number or contact.phone if contact else '') or (lead.phone if lead else '')
+        digits = ''.join(ch for ch in (phone or '') if ch.isdigit())
+
+        mailto_url = f"mailto:{email}?subject={quote(subject)}&body={quote(body)}" if email else ''
+        whatsapp_url = f"https://wa.me/{digits}?text={quote(body)}" if digits else ''
+
+        return Response({
+            'subject': subject,
+            'body': body,
+            'mailto_url': mailto_url,
+            'whatsapp_url': whatsapp_url,
+        })
+
+
+class LogOutreachAPIView(APIView):
+    """Log template-based Email (mailto/copy) or WhatsApp outreach to 360 timeline."""
+
+    permission_classes = [IsCRMTenantMember]
+
+    def post(self, request):
+        ser = LogOutreachSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        data = ser.validated_data
+        tenant = get_active_tenant(request.user)
+
+        now = timezone.now()
+        subject = data.get('subject') or f"{data['channel'].title()} outreach"
+        act = ActivityLog.objects.create(
+            tenant=tenant,
+            actor=request.user,
+            activity_type=data['channel'],
+            subject=subject,
+            body=data['body'],
+            metadata={
+                'template_id': str(data['template_id']) if data.get('template_id') else None,
+                'delivery_mode': 'whatsapp_api' if (data['channel'] == 'whatsapp' and data.get('send_via_api')) else 'template_client',
+            },
+            contact_id=data.get('contact_id'),
+            deal_id=data.get('deal_id'),
+            lead_id=data.get('lead_id'),
+            account_id=data.get('account_id'),
+        )
+
+        if data.get('contact_id'):
+            Contact.objects.filter(id=data['contact_id'], tenant=tenant).update(last_contacted_at=now)
+        if data.get('deal_id'):
+            Deal.objects.filter(id=data['deal_id'], tenant=tenant).update(last_activity_at=now, is_rotten=False)
+
+        if data['channel'] == 'whatsapp' and data.get('send_via_api') and data.get('contact_id'):
+            contact = Contact.objects.filter(id=data['contact_id'], tenant=tenant).only('phone', 'whatsapp_number').first()
+            phone = (contact.whatsapp_number or contact.phone) if contact else ''
+            if phone:
+                send_crm_whatsapp_task.delay(str(tenant.id), str(act.id), phone, data['body'])
+
+        return Response(ActivityLogSerializer(act).data, status=status.HTTP_201_CREATED)

@@ -1,6 +1,7 @@
 from rest_framework import serializers
 
-from crm.models import ActivityLog, Task
+from crm.models import ActivityLog, CallScript, MessageTemplate, Task
+from crm.template_utils import extract_template_variables
 
 
 class ActivityLogSerializer(serializers.ModelSerializer):
@@ -72,3 +73,69 @@ class TaskSerializer(serializers.ModelSerializer):
 
     def get_contact_name(self, obj):
         return str(obj.contact) if obj.contact_id else ''
+
+
+class CallScriptSerializer(serializers.ModelSerializer):
+    campaign_name = serializers.CharField(source='campaign.name', read_only=True, default='')
+
+    class Meta:
+        model = CallScript
+        fields = [
+            'id',
+            'name',
+            'campaign',
+            'campaign_name',
+            'body',
+            'objections',
+            'is_active',
+            'created_at',
+            'updated_at',
+        ]
+        read_only_fields = ['id', 'created_at', 'updated_at']
+
+
+class MessageTemplateSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = MessageTemplate
+        fields = [
+            'id',
+            'channel',
+            'name',
+            'subject',
+            'body',
+            'variables_used',
+            'created_at',
+            'updated_at',
+        ]
+        read_only_fields = ['id', 'variables_used', 'created_at', 'updated_at']
+
+    def create(self, validated_data):
+        validated_data['variables_used'] = extract_template_variables(
+            validated_data.get('subject', ''),
+            validated_data.get('body', ''),
+        )
+        return super().create(validated_data)
+
+    def update(self, instance, validated_data):
+        subject = validated_data.get('subject', instance.subject)
+        body = validated_data.get('body', instance.body)
+        validated_data['variables_used'] = extract_template_variables(subject, body)
+        return super().update(instance, validated_data)
+
+
+class TemplateRenderPreviewSerializer(serializers.Serializer):
+    contact_id = serializers.UUIDField(required=False, allow_null=True)
+    deal_id = serializers.UUIDField(required=False, allow_null=True)
+    lead_id = serializers.UUIDField(required=False, allow_null=True)
+
+
+class LogOutreachSerializer(serializers.Serializer):
+    channel = serializers.ChoiceField(choices=['email', 'whatsapp'])
+    template_id = serializers.UUIDField(required=False, allow_null=True)
+    subject = serializers.CharField(max_length=255, required=False, allow_blank=True, default='')
+    body = serializers.CharField()
+    contact_id = serializers.UUIDField(required=False, allow_null=True)
+    deal_id = serializers.UUIDField(required=False, allow_null=True)
+    lead_id = serializers.UUIDField(required=False, allow_null=True)
+    account_id = serializers.UUIDField(required=False, allow_null=True)
+    send_via_api = serializers.BooleanField(default=False)

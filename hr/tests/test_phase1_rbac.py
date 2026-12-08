@@ -204,3 +204,16 @@ class HRPhase1RBACTests(APITestCase):
         self.assertEqual(self.client.get(reverse('salary-history-list')).status_code, status.HTTP_403_FORBIDDEN)
         self.assertEqual(self.client.get(reverse('hrms-settings')).status_code, status.HTTP_403_FORBIDDEN)
         self.assertEqual(self.client.get(reverse('hr-reports')).status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_employee_checkin_checkout_flow(self):
+        self.client.force_authenticate(user=self.emp_user_a1)
+        res_today = self.client.get(reverse('attendance-today-status'))
+        self.assertEqual(res_today.status_code, status.HTTP_200_OK)
+
+        res_in = self.client.post(reverse('attendance-check-in'), {}, format='json')
+        self.assertIn(res_in.status_code, (status.HTTP_200_OK, status.HTTP_201_CREATED))
+        self.assertIsNotNone(res_in.data.get('check_in_time'))
+
+        res_out = self.client.post(reverse('attendance-check-out'), {}, format='json')
+        self.assertEqual(res_out.status_code, status.HTTP_200_OK)
+        self.assertIsNotNone(res_out.data.get('check_out_time'))

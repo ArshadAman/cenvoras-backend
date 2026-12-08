@@ -42,6 +42,7 @@ urlpatterns = [
     path('api/ai/', include('ai_assistant.urls')),
     path('api/hr/', include('hr.urls')),
     path('api/lead-ops/', include('lead_ops.urls')),
+    path('api/crm/', include('crm.urls')),
     
     # References & Public SEO pages (single unique registration)
     path('', include('references.urls')),

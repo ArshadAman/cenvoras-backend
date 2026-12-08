@@ -83,6 +83,7 @@ INSTALLED_APPS = [
     'references',
     'hr',
     'lead_ops',
+    'crm',
     'cloudinary',
     'cloudinary_storage',
     'dbbackup',

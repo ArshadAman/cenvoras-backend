@@ -1,0 +1,43 @@
+from django.contrib import admin
+
+from .models import (
+    Account,
+    ActivityLog,
+    AgencyInvoice,
+    AgencyInvoiceItem,
+    AgencyPayment,
+    AgencyQuote,
+    AgencyQuoteItem,
+    CRMSettings,
+    CallScript,
+    Contact,
+    CustomFieldDefinition,
+    Deal,
+    ImportJob,
+    MessageTemplate,
+    Pipeline,
+    PipelineStage,
+    Task,
+    WebForm,
+)
+
+admin.site.register([
+    CRMSettings,
+    CustomFieldDefinition,
+    Account,
+    Contact,
+    Pipeline,
+    PipelineStage,
+    Deal,
+    Task,
+    ActivityLog,
+    CallScript,
+    MessageTemplate,
+    WebForm,
+    ImportJob,
+    AgencyQuote,
+    AgencyQuoteItem,
+    AgencyInvoice,
+    AgencyInvoiceItem,
+    AgencyPayment,
+])

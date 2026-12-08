@@ -146,6 +146,54 @@ class CampaignStageTemplate(models.Model):
         return f"{self.order}. {self.name}"
 
 
+class LeadImportBatch(models.Model):
+    DUPLICATE_POLICIES = [
+        ('skip', 'Skip Duplicates'),
+        ('update', 'Update Existing'),
+        ('allow', 'Allow Duplicates'),
+    ]
+    STATUS_CHOICES = [
+        ('committed', 'Committed'),
+        ('rolled_back', 'Rolled Back'),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='lead_import_batches',
+    )
+    campaign = models.ForeignKey(
+        LeadCampaign,
+        on_delete=models.CASCADE,
+        related_name='import_batches',
+    )
+    uploaded_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='uploaded_lead_batches',
+    )
+    file_name = models.CharField(max_length=255, blank=True, default='')
+    duplicate_policy = models.CharField(max_length=20, choices=DUPLICATE_POLICIES, default='skip')
+    total_rows = models.PositiveIntegerField(default=0)
+    created_count = models.PositiveIntegerField(default=0)
+    updated_count = models.PositiveIntegerField(default=0)
+    skipped_duplicates = models.PositiveIntegerField(default=0)
+    error_count = models.PositiveIntegerField(default=0)
+    error_rows_json = models.JSONField(default=list, blank=True)
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='committed')
+    created_at = models.DateTimeField(auto_now_add=True)
+    rolled_back_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f"Batch {self.id} ({self.created_count} created)"
+
+
 class Lead(models.Model):
     STATUS_CHOICES = [
         ('new', 'New'),
@@ -176,6 +224,13 @@ class Lead(models.Model):
     campaign = models.ForeignKey(
         LeadCampaign,
         on_delete=models.CASCADE,
+        related_name='leads',
+    )
+    import_batch = models.ForeignKey(
+        LeadImportBatch,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
         related_name='leads',
     )
     name = models.CharField(max_length=255)

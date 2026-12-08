@@ -279,9 +279,9 @@ REST_FRAMEWORK = {
 # CORS configuration (allow all for development, restrict in production)
 CORS_ALLOW_ALL_ORIGINS = os.environ.get('CORS_ALLOW_ALL_ORIGINS', 'False').lower() in ('1', 'true', 'yes', 'on')
 CORS_ALLOW_CREDENTIALS = os.environ.get('CORS_ALLOW_CREDENTIALS', 'False').lower() in ('1', 'true', 'yes', 'on')
-raw_cors_allowed = os.environ.get('CORS_ALLOWED_ORIGINS', 'https://cenvora.app,https://www.cenvora.app,https://dev.cenvora.app,https://devapi.cenvora.app,https://api.cenvora.app,https://api.cenvora.co.in,https://cenvora.co.in,https://www.cenvora.co.in')
+raw_cors_allowed = os.environ.get('CORS_ALLOWED_ORIGINS', 'https://cenvora.app,https://www.cenvora.app,https://dev.cenvora.app,https://devapi.cenvora.app,https://api.cenvora.app,https://api.cenvora.co.in,https://cenvora.co.in,https://www.cenvora.co.in,https://crm.cenvora.co.in')
 cors_origins = [origin.strip() for origin in raw_cors_allowed.split(',') if origin.strip()]
-for required_origin in ('https://cenvora.app', 'https://www.cenvora.app', 'https://cenvora.co.in', 'https://www.cenvora.co.in'):
+for required_origin in ('https://cenvora.app', 'https://www.cenvora.app', 'https://cenvora.co.in', 'https://www.cenvora.co.in', 'https://crm.cenvora.co.in'):
     if required_origin not in cors_origins:
         cors_origins.append(required_origin)
 CORS_ALLOWED_ORIGINS = cors_origins
@@ -295,9 +295,9 @@ if DEBUG:
     ])
 
 
-raw_csrf_trusted = os.environ.get('CSRF_TRUSTED_ORIGINS', 'https://cenvora.app,https://www.cenvora.app,https://dev.cenvora.app,https://devapi.cenvora.app,https://api.cenvora.app,https://api.cenvora.co.in,https://cenvora.co.in,https://www.cenvora.co.in')
+raw_csrf_trusted = os.environ.get('CSRF_TRUSTED_ORIGINS', 'https://cenvora.app,https://www.cenvora.app,https://dev.cenvora.app,https://devapi.cenvora.app,https://api.cenvora.app,https://api.cenvora.co.in,https://cenvora.co.in,https://www.cenvora.co.in,https://crm.cenvora.co.in')
 csrf_trusted_origins = [origin.strip() for origin in raw_csrf_trusted.split(',') if origin.strip()]
-for required_origin in ('https://cenvora.app', 'https://www.cenvora.app', 'https://cenvora.co.in', 'https://www.cenvora.co.in'):
+for required_origin in ('https://cenvora.app', 'https://www.cenvora.app', 'https://cenvora.co.in', 'https://www.cenvora.co.in', 'https://crm.cenvora.co.in'):
     if required_origin not in csrf_trusted_origins:
         csrf_trusted_origins.append(required_origin)
 CSRF_TRUSTED_ORIGINS = csrf_trusted_origins

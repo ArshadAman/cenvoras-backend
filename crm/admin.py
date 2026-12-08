@@ -3,6 +3,11 @@ from django.contrib import admin
 from .models import (
     Account,
     ActivityLog,
+    AgencyInvoice,
+    AgencyInvoiceItem,
+    AgencyPayment,
+    AgencyQuote,
+    AgencyQuoteItem,
     CRMSettings,
     CallScript,
     Contact,
@@ -30,4 +35,9 @@ admin.site.register([
     MessageTemplate,
     WebForm,
     ImportJob,
+    AgencyQuote,
+    AgencyQuoteItem,
+    AgencyInvoice,
+    AgencyInvoiceItem,
+    AgencyPayment,
 ])

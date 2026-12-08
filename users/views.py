@@ -1148,6 +1148,51 @@ def google_login_view(request):
 
 
 @api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def create_handoff_view(request):
+    """Issue a one-time cross-subdomain handoff code for an authenticated user."""
+    import secrets
+    from subscription.services import get_tenant_entitlements
+
+    target_surface = str(request.data.get('target_surface') or 'crm').strip().lower()
+    if target_surface not in ('crm', 'erp'):
+        return Response({'error': 'Invalid target_surface. Must be "crm" or "erp".'}, status=status.HTTP_400_BAD_REQUEST)
+
+    entitlements = get_tenant_entitlements(request.user)
+    if target_surface == 'crm' and not entitlements.get('has_crm'):
+        return Response(
+            {
+                'code': 'CRM_UPGRADE_REQUIRED',
+                'error': 'Your account only includes Cenvora ERP. Upgrade to ERP + CRM Bundle to access Cenvora CRM.',
+            },
+            status=status.HTTP_403_FORBIDDEN,
+        )
+    if target_surface == 'erp' and not entitlements.get('has_erp'):
+        return Response(
+            {
+                'code': 'ERP_UPGRADE_REQUIRED',
+                'error': 'Your account only includes Cenvora CRM. Upgrade to ERP + CRM Bundle to access Cenvora ERP.',
+            },
+            status=status.HTTP_403_FORBIDDEN,
+        )
+
+    handoff_code = secrets.token_urlsafe(32)
+    cache.set(
+        f'auth:handoff:{handoff_code}',
+        {'user_id': str(request.user.id), 'target_surface': target_surface},
+        timeout=60,
+    )
+    return Response(
+        {
+            'handoff_code': handoff_code,
+            'target_surface': target_surface,
+            'entitlements': entitlements,
+        },
+        status=status.HTTP_200_OK,
+    )
+
+
+@api_view(['POST'])
 @permission_classes([AllowAny])
 def exchange_handoff_view(request):
     """Exchange a one-time cross-subdomain handoff code for fresh JWT tokens."""
@@ -1159,15 +1204,42 @@ def exchange_handoff_view(request):
         return Response({'error': 'Handoff code is required.'}, status=status.HTTP_400_BAD_REQUEST)
 
     cache_key = f'auth:handoff:{code}'
-    user_id = cache.get(cache_key)
-    if not user_id:
+    cached = cache.get(cache_key)
+    if not cached:
         return Response({'error': 'Invalid or expired handoff code.'}, status=status.HTTP_400_BAD_REQUEST)
     cache.delete(cache_key)
+
+    if isinstance(cached, dict):
+        user_id = cached.get('user_id')
+        cached_surface = str(cached.get('target_surface') or '').strip().lower()
+    else:
+        user_id = cached
+        cached_surface = ''
+
+    requested_surface = str(request.data.get('target_surface') or cached_surface or '').strip().lower()
 
     User = get_user_model()
     user = User.objects.filter(id=user_id, is_active=True).first()
     if not user:
         return Response({'error': 'User not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+    entitlements = get_tenant_entitlements(user)
+    if requested_surface == 'crm' and not entitlements.get('has_crm'):
+        return Response(
+            {
+                'code': 'CRM_UPGRADE_REQUIRED',
+                'error': 'Your account only includes Cenvora ERP. Upgrade to ERP + CRM Bundle to access Cenvora CRM.',
+            },
+            status=status.HTTP_403_FORBIDDEN,
+        )
+    if requested_surface == 'erp' and not entitlements.get('has_erp'):
+        return Response(
+            {
+                'code': 'ERP_UPGRADE_REQUIRED',
+                'error': 'Your account only includes Cenvora CRM. Upgrade to ERP + CRM Bundle to access Cenvora ERP.',
+            },
+            status=status.HTTP_403_FORBIDDEN,
+        )
 
     refresh = RefreshToken.for_user(user)
     refresh['username'] = user.username
@@ -1176,8 +1248,47 @@ def exchange_handoff_view(request):
     return Response({
         'token': str(refresh.access_token),
         'refresh': str(refresh),
-        'entitlements': get_tenant_entitlements(user),
+        'entitlements': entitlements,
+        'target_surface': requested_surface or ('crm' if entitlements.get('has_crm') else 'erp'),
     }, status=status.HTTP_200_OK)
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def logout_view(request):
+    """Revoke refresh token on logout across ERP and CRM portals."""
+    from rest_framework_simplejwt.tokens import RefreshToken
+
+    refresh_token = str(request.data.get('refresh') or '').strip()
+    if refresh_token:
+        try:
+            token_obj = RefreshToken(refresh_token)
+            jti = token_obj.get('jti')
+            if jti:
+                cache.set(f'auth:revoked_jti:{jti}', 1, timeout=86400 * 7)
+            if hasattr(token_obj, 'blacklist'):
+                token_obj.blacklist()
+        except Exception:
+            pass
+
+    if getattr(request, 'user', None) and request.user.is_authenticated:
+        try:
+            from audit_log.models import AuditLog
+            from audit_log.signals import get_client_ip
+            AuditLog.objects.create(
+                tenant=getattr(request.user, 'active_tenant', None) or request.user,
+                user=request.user,
+                user_email=request.user.email,
+                action='LOGOUT',
+                model_name='User',
+                object_id=str(request.user.id),
+                object_repr=str(request.user),
+                ip_address=get_client_ip(request),
+            )
+        except Exception:
+            pass
+
+    return Response({'success': True}, status=status.HTTP_200_OK)
 
 
 

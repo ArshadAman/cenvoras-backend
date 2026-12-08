@@ -1,6 +1,11 @@
 from django.http import JsonResponse
 
-from .services import can_use_feature, get_effective_plan_code, is_vip_user
+from .services import (
+    can_use_feature,
+    get_effective_plan_code,
+    get_tenant_entitlements,
+    is_vip_user,
+)
 
 
 class SubscriptionAccessMiddleware:
@@ -18,6 +23,10 @@ class SubscriptionAccessMiddleware:
         '/api/billing/customers/',
         '/api/billing/payments/',
     )
+
+    CRM_PREFIXES = ('/api/crm/', '/api/lead-ops/')
+    CRM_PUBLIC_EXEMPT = ('/api/crm/health/', '/api/crm/public/', '/api/crm/webhooks/')
+    ERP_ONLY_PREFIXES = ('/api/billing/', '/api/inventory/', '/api/ledger/')
 
     # Route-based feature checks (ordered from specific to generic).
     FEATURE_RULES = (
@@ -93,6 +102,25 @@ class SubscriptionAccessMiddleware:
 
         if is_vip_user(user):
             return self.get_response(request)
+
+        # Strict ERP vs CRM surface entitlement gate (non-bypassable)
+        entitlements = get_tenant_entitlements(user)
+        is_crm_route = any(self._path_matches_prefix(path, p) for p in self.CRM_PREFIXES)
+        is_crm_public = any(self._path_matches_prefix(path, p) for p in self.CRM_PUBLIC_EXEMPT)
+        if is_crm_route and not is_crm_public and not entitlements.get('has_crm'):
+            return self._forbidden(
+                code='CRM_UPGRADE_REQUIRED',
+                message='Your subscription does not include Cenvora CRM. Upgrade to CRM or ERP + CRM Bundle.',
+                path=path,
+            )
+
+        is_erp_route = any(self._path_matches_prefix(path, p) for p in self.ERP_ONLY_PREFIXES)
+        if is_erp_route and not entitlements.get('has_erp'):
+            return self._forbidden(
+                code='ERP_UPGRADE_REQUIRED',
+                message='Your subscription does not include Cenvora ERP. Upgrade to ERP or ERP + CRM Bundle.',
+                path=path,
+            )
 
         # Task 5.1: Check Perpetual License & AMC enforcement
         tenant = getattr(user, 'active_tenant', user)

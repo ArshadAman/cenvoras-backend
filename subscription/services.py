@@ -70,6 +70,54 @@ def is_vip_user(user: User) -> bool:
     return bool(getattr(tenant, 'is_lifetime_free', False))
 
 
+def get_tenant_entitlements(user: User) -> dict[str, bool]:
+    """Return {'has_erp': bool, 'has_crm': bool} for the user's active tenant."""
+    if not user or not getattr(user, 'is_authenticated', False):
+        return {'has_erp': False, 'has_crm': False}
+    if getattr(user, 'is_superuser', False) or is_vip_user(user):
+        return {'has_erp': True, 'has_crm': True}
+
+    tenant = get_tenant(user)
+    sub = getattr(tenant, 'subscription', None)
+    if sub is not None:
+        return {
+            'has_erp': bool(sub.has_erp or getattr(sub.plan, 'has_erp', False)),
+            'has_crm': bool(sub.has_crm or getattr(sub.plan, 'has_crm', False)),
+        }
+    return {'has_erp': True, 'has_crm': False}
+
+
+def assign_trial_entitlements(user: User, selected_product: str = 'erp'):
+    """Assign 14-day trial entitlements on TenantSubscription for erp, crm, or bundle."""
+    from subscription.models import BillingCycle, Plan, SubscriptionStatus, TenantSubscription
+
+    prod = (selected_product or 'erp').strip().lower()
+    has_erp = prod in ('erp', 'bundle')
+    has_crm = prod in ('crm', 'bundle')
+
+    plan = Plan.objects.filter(is_active=True).order_by('monthly_price').first()
+    if not plan:
+        plan, _ = Plan.objects.get_or_create(
+            code='trial_default',
+            defaults={'name': '14-Day Trial', 'has_erp': has_erp, 'has_crm': has_crm},
+        )
+
+    tenant = get_tenant(user)
+    trial_end = getattr(tenant, 'trial_ends_at', None) or (timezone.now() + timedelta(days=14))
+    sub, _ = TenantSubscription.objects.update_or_create(
+        tenant=tenant,
+        defaults={
+            'plan': plan,
+            'billing_cycle': BillingCycle.MONTHLY,
+            'status': SubscriptionStatus.TRIAL,
+            'current_period_end': trial_end,
+            'has_erp': has_erp,
+            'has_crm': has_crm,
+        },
+    )
+    return sub
+
+
 def get_tenant_subscription(user: User):
     tenant = get_tenant(user)
     return getattr(tenant, 'subscription', None)

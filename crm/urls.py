@@ -4,6 +4,11 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.routers import DefaultRouter
 
+from crm.views_analytics import (
+    CRMRepLeaderboardAPIView,
+    CRMRevenueForecastAPIView,
+    CRMSmartDashboardAPIView,
+)
 from crm.views_billing import (
     AgencyInvoiceViewSet,
     AgencyQuoteViewSet,
@@ -62,5 +67,8 @@ urlpatterns = [
     path('webhooks/leads/<str:token>/', WebhookLeadIngestAPIView.as_view(), name='crm-webhook-lead-ingest'),
     path('public/quotes/<str:public_token>/', PublicQuoteDetailAPIView.as_view(), name='crm-public-quote-detail'),
     path('public/quotes/<str:public_token>/respond/', PublicQuoteRespondAPIView.as_view(), name='crm-public-quote-respond'),
+    path('analytics/overview/', CRMSmartDashboardAPIView.as_view(), name='crm-analytics-overview'),
+    path('analytics/forecast/', CRMRevenueForecastAPIView.as_view(), name='crm-analytics-forecast'),
+    path('analytics/leaderboard/', CRMRepLeaderboardAPIView.as_view(), name='crm-analytics-leaderboard'),
     path('', include(router.urls)),
 ]

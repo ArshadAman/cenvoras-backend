@@ -274,6 +274,7 @@ REST_FRAMEWORK = {
     'DEFAULT_THROTTLE_RATES': {
         'anon': os.environ.get('DRF_THROTTLE_ANON', '120/minute'),
         'user': os.environ.get('DRF_THROTTLE_USER', '600/minute'),
+        'crm_public': os.environ.get('DRF_THROTTLE_CRM_PUBLIC', '20/minute'),
     },
 }
 

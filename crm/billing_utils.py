@@ -87,11 +87,12 @@ def render_agency_quote_html(quote) -> str:
     gst_split = split_gst_components(quote.tax_total, getattr(tenant, 'state', ''), quote.place_of_supply)
     rows_html = []
     for idx, item in enumerate(quote.items.all(), start=1):
+        desc_html = f'<div class="sub">{escape(item.description)}</div>' if item.description else ''
         rows_html.append(
             f"<tr>"
             f"<td>{idx}</td>"
             f"<td><strong>{escape(item.name)}</strong>"
-            f"{f'<div class=\"sub\">{escape(item.description)}</div>' if item.description else ''}</td>"
+            f"{desc_html}</td>"
             f"<td>{escape(item.sac_code)}</td>"
             f"<td>{escape(item.get_billing_unit_display())}</td>"
             f"<td class='num'>{item.quantity}</td>"
@@ -176,11 +177,12 @@ def render_agency_invoice_html(invoice) -> str:
     gst_split = split_gst_components(invoice.tax_total, getattr(tenant, 'state', ''), invoice.place_of_supply)
     rows_html = []
     for idx, item in enumerate(invoice.items.all(), start=1):
+        desc_html = f'<div class="sub">{escape(item.description)}</div>' if item.description else ''
         rows_html.append(
             f"<tr>"
             f"<td>{idx}</td>"
             f"<td><strong>{escape(item.name)}</strong>"
-            f"{f'<div class=\"sub\">{escape(item.description)}</div>' if item.description else ''}</td>"
+            f"{desc_html}</td>"
             f"<td>{escape(item.sac_code)}</td>"
             f"<td>{escape(item.get_billing_unit_display())}</td>"
             f"<td class='num'>{item.quantity}</td>"

@@ -794,7 +794,11 @@ def create_plan_payment_order(request):
 	raw_name = str(getattr(tenant, 'business_name', '') or tenant.get_full_name() or 'Cenvora Customer').strip()
 	customer_name = re.sub(r'[^A-Za-z0-9 ._-]', '', raw_name)[:80].strip() or 'Cenvora Customer'
 
-	return_base = str(getattr(settings, 'CASHFREE_RETURN_URL', 'https://cenvora.co.in/profile') or 'https://cenvora.co.in/profile').strip()
+	surface = str(request.data.get('surface') or '').strip().lower()
+	if surface == 'crm':
+		return_base = 'https://crm.cenvora.co.in/settings/billing'
+	else:
+		return_base = str(getattr(settings, 'CASHFREE_RETURN_URL', 'https://cenvora.co.in/profile') or 'https://cenvora.co.in/profile').strip()
 	if current_cashfree_env == 'production' and return_base.startswith('http://'):
 		return_base = 'https://' + return_base[len('http://'):]
 	sep = '&' if '?' in return_base else '?'

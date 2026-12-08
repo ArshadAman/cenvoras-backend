@@ -155,6 +155,7 @@ def quick_signup_view(request):
             'gstin': validated.get('gstin', ''),
             'state': validated.get('state'),
             'city': validated.get('city'),
+            'selected_product': str(request.data.get('selected_product') or 'erp').strip().lower(),
             'password_hash': make_password(validated['password']),
             'requested_at': timezone.now().isoformat(),
         }
@@ -231,6 +232,9 @@ def quick_signup_view(request):
                 last_login_at=timezone.now(),
             )
 
+            from subscription.services import assign_trial_entitlements
+            assign_trial_entitlements(user, pending.get('selected_product', 'erp'))
+
             cache.delete(_signup_otp_key(email))
             cache.delete(_signup_pending_key(email))
 
@@ -275,6 +279,26 @@ class CustomTokenObtainPairView(TokenObtainPairView):
                 qs = qs.filter(Q(id=tenant_id, parent__isnull=True) | Q(parent_id=tenant_id))
             user = qs.first()
             if user:
+                from subscription.services import get_tenant_entitlements
+                target_surface = str(request.data.get('target_surface') or '').strip().lower()
+                entitlements = get_tenant_entitlements(user)
+                if target_surface == 'crm' and not entitlements.get('has_crm'):
+                    return Response(
+                        {
+                            'code': 'CRM_UPGRADE_REQUIRED',
+                            'error': 'Your account only includes Cenvora ERP. Upgrade to ERP + CRM Bundle to access Cenvora CRM.',
+                        },
+                        status=status.HTTP_403_FORBIDDEN,
+                    )
+                if target_surface == 'erp' and not entitlements.get('has_erp'):
+                    return Response(
+                        {
+                            'code': 'ERP_UPGRADE_REQUIRED',
+                            'error': 'Your account only includes Cenvora CRM. Upgrade to ERP + CRM Bundle to access Cenvora ERP.',
+                        },
+                        status=status.HTTP_403_FORBIDDEN,
+                    )
+
                 from audit_log.signals import get_client_ip
                 AuditLog.objects.create(
                     tenant=user.active_tenant,
@@ -286,6 +310,12 @@ class CustomTokenObtainPairView(TokenObtainPairView):
                     object_repr=str(user),
                     ip_address=get_client_ip(request)
                 )
+                response.data['entitlements'] = entitlements
+                if target_surface == 'crm':
+                    import secrets
+                    handoff_code = secrets.token_urlsafe(32)
+                    cache.set(f'auth:handoff:{handoff_code}', str(user.id), timeout=60)
+                    response.data['handoff_code'] = handoff_code
         return response
 
 @swagger_auto_schema(
@@ -1048,6 +1078,30 @@ def google_login_view(request):
                     last_login_at=timezone.now(),
                     role='admin',  # Google OAuth registers new users as business owner admin by default
                 )
+                from subscription.services import assign_trial_entitlements
+                assign_trial_entitlements(user, str(request.data.get('selected_product') or 'erp'))
+
+        from subscription.services import get_tenant_entitlements
+        target_surface = str(request.data.get('target_surface') or '').strip().lower()
+        entitlements = get_tenant_entitlements(user)
+        if target_surface == 'crm' and not entitlements.get('has_crm'):
+            return Response(
+                {
+                    'success': False,
+                    'code': 'CRM_UPGRADE_REQUIRED',
+                    'error': 'Your account only includes Cenvora ERP. Upgrade to ERP + CRM Bundle to access Cenvora CRM.',
+                },
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        if target_surface == 'erp' and not entitlements.get('has_erp'):
+            return Response(
+                {
+                    'success': False,
+                    'code': 'ERP_UPGRADE_REQUIRED',
+                    'error': 'Your account only includes Cenvora CRM. Upgrade to ERP + CRM Bundle to access Cenvora ERP.',
+                },
+                status=status.HTTP_403_FORBIDDEN,
+            )
             
         # Create audit log entry for the login
         from audit_log.models import AuditLog
@@ -1069,12 +1123,20 @@ def google_login_view(request):
         refresh['email'] = user.email
         refresh['role'] = user.role
         
+        handoff_code = None
+        if target_surface == 'crm' or (is_new_user and str(request.data.get('selected_product') or '').lower() == 'crm'):
+            import secrets
+            handoff_code = secrets.token_urlsafe(32)
+            cache.set(f'auth:handoff:{handoff_code}', str(user.id), timeout=60)
+
         return Response({
             'success': True,
             'message': 'Welcome to Cenvora!' if not is_new_user else 'Account created successfully with Google!',
             'token': str(refresh.access_token),
             'refresh': str(refresh),
             'user': UserProfileSerializer(user).data,
+            'entitlements': entitlements,
+            'handoff_code': handoff_code,
             'is_new_user': is_new_user,
             'profile_completed': user.profile_completed
         }, status=status.HTTP_200_OK)
@@ -1083,6 +1145,39 @@ def google_login_view(request):
         return Response({'success': False, 'error': 'Failed to communicate with Google authentication server'}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
     except Exception:
         return Response({'success': False, 'error': 'Google authentication failed.'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def exchange_handoff_view(request):
+    """Exchange a one-time cross-subdomain handoff code for fresh JWT tokens."""
+    from rest_framework_simplejwt.tokens import RefreshToken
+    from subscription.services import get_tenant_entitlements
+
+    code = str(request.data.get('code') or '').strip()
+    if not code:
+        return Response({'error': 'Handoff code is required.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    cache_key = f'auth:handoff:{code}'
+    user_id = cache.get(cache_key)
+    if not user_id:
+        return Response({'error': 'Invalid or expired handoff code.'}, status=status.HTTP_400_BAD_REQUEST)
+    cache.delete(cache_key)
+
+    User = get_user_model()
+    user = User.objects.filter(id=user_id, is_active=True).first()
+    if not user:
+        return Response({'error': 'User not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+    refresh = RefreshToken.for_user(user)
+    refresh['username'] = user.username
+    refresh['email'] = user.email
+    refresh['role'] = user.role
+    return Response({
+        'token': str(refresh.access_token),
+        'refresh': str(refresh),
+        'entitlements': get_tenant_entitlements(user),
+    }, status=status.HTTP_200_OK)
 
 
 

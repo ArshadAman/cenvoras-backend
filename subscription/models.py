@@ -36,7 +36,8 @@ class Plan(models.Model):
     max_invoices_per_month = models.IntegerField(default=-1, help_text="-1 for unlimited")
     
     features = models.ManyToManyField(Feature, blank=True, related_name='plans')
-    
+    has_erp = models.BooleanField(default=True, help_text="Unlocks Cenvora ERP (cenvora.co.in)")
+    has_crm = models.BooleanField(default=False, help_text="Unlocks Cenvora CRM (crm.cenvora.co.in)")
     is_active = models.BooleanField(default=True)
     
     def __str__(self):
@@ -129,6 +130,8 @@ class TenantSubscription(models.Model):
     
     stripe_customer_id = models.CharField(max_length=100, blank=True, null=True)
     stripe_subscription_id = models.CharField(max_length=100, blank=True, null=True)
+    has_erp = models.BooleanField(default=True)
+    has_crm = models.BooleanField(default=False)
     
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

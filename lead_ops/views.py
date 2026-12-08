@@ -1,4 +1,10 @@
+import csv
+from datetime import timedelta
+import io
 import uuid
+
+from django.db import transaction
+from django.utils.dateparse import parse_datetime
 
 from django.db.models import Count, Q
 from django.http import HttpResponse
@@ -17,6 +23,7 @@ from lead_ops.models import (
     GroupActivityLog,
     Lead,
     LeadCallLog,
+    LeadImportBatch,
     LeadCampaign,
     LeadStageProgress,
 )
@@ -255,7 +262,12 @@ class LeadCampaignViewSet(viewsets.ModelViewSet):
         if not uploaded:
             return Response({'error': 'Please upload a CSV or Excel file.'}, status=status.HTTP_400_BAD_REQUEST)
         try:
-            data = preview_import(uploaded)
+            data = preview_import(
+                uploaded,
+                campaign=campaign,
+                mapping=request.data.get('mapping'),
+                duplicate_policy=str(request.data.get('duplicate_policy') or 'skip').strip().lower(),
+            )
         except Exception as exc:
             return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         return Response(data)
@@ -272,11 +284,98 @@ class LeadCampaignViewSet(viewsets.ModelViewSet):
         if not uploaded:
             return Response({'error': 'Please upload a CSV or Excel file.'}, status=status.HTTP_400_BAD_REQUEST)
         mapping = request.data.get('mapping', {})
+        duplicate_policy = str(request.data.get('duplicate_policy') or 'skip').strip().lower()
         try:
-            result = commit_import(campaign, uploaded, mapping, request.user)
+            result = commit_import(
+                campaign,
+                uploaded,
+                mapping,
+                request.user,
+                duplicate_policy=duplicate_policy,
+                file_name=getattr(uploaded, 'name', ''),
+            )
         except Exception as exc:
             return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         return Response(result, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=['get'], url_path='import-batches')
+    def import_batches(self, request, pk=None):
+        campaign = self.get_object()
+        batches = LeadImportBatch.objects.filter(campaign=campaign).select_related('uploaded_by')[:25]
+        return Response([
+            {
+                'id': str(b.id),
+                'file_name': b.file_name,
+                'duplicate_policy': b.duplicate_policy,
+                'total_rows': b.total_rows,
+                'created_count': b.created_count,
+                'updated_count': b.updated_count,
+                'skipped_duplicates': b.skipped_duplicates,
+                'error_count': b.error_count,
+                'status': b.status,
+                'created_at': b.created_at,
+                'rolled_back_at': b.rolled_back_at,
+                'uploaded_by_name': (b.uploaded_by.get_full_name() or b.uploaded_by.username) if b.uploaded_by else '',
+            }
+            for b in batches
+        ])
+
+    @action(detail=True, methods=['get'], url_path=r'import-batches/(?P<batch_id>[^/.]+)/errors-csv')
+    def import_batch_errors_csv(self, request, pk=None, batch_id=None):
+        campaign = self.get_object()
+        batch = LeadImportBatch.objects.filter(id=batch_id, campaign=campaign).first()
+        if not batch:
+            return Response({'error': 'Import batch not found.'}, status=status.HTTP_404_NOT_FOUND)
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(['Row', 'Error', 'Raw Data'])
+        for err in (batch.error_rows_json or []):
+            writer.writerow([err.get('row', ''), err.get('error', ''), str(err.get('data', {}))])
+        resp = HttpResponse(buf.getvalue(), content_type='text/csv')
+        resp['Content-Disposition'] = f'attachment; filename="import_errors_{batch.id}.csv"'
+        return resp
+
+    @action(detail=True, methods=['post'], url_path=r'import-batches/(?P<batch_id>[^/.]+)/rollback')
+    def import_batch_rollback(self, request, pk=None, batch_id=None):
+        campaign = self.get_object()
+        if not (is_group_manager(request.user, campaign.group) or is_group_coordinator(request.user, campaign.group)):
+            return Response({'error': 'Only Manager or Coordinator can roll back imports.'}, status=status.HTTP_403_FORBIDDEN)
+        batch = LeadImportBatch.objects.filter(id=batch_id, campaign=campaign).first()
+        if not batch:
+            return Response({'error': 'Import batch not found.'}, status=status.HTTP_404_NOT_FOUND)
+        if batch.status == 'rolled_back':
+            return Response({'error': 'This import batch has already been rolled back.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        with transaction.atomic():
+            eligible_qs = Lead.objects.filter(
+                import_batch=batch,
+                campaign=campaign,
+                called_at__isnull=True,
+                latest_call_outcome='',
+                status__in=['new', 'cold_call_assigned'],
+            )
+            deleted_count, _ = eligible_qs.delete()
+            preserved_count = Lead.objects.filter(import_batch=batch, campaign=campaign).count()
+            batch.status = 'rolled_back'
+            batch.rolled_back_at = timezone.now()
+            batch.save(update_fields=['status', 'rolled_back_at'])
+            log_group_activity(
+                group=campaign.group,
+                actor=request.user,
+                action='leads_import_rolled_back',
+                campaign=campaign,
+                details={
+                    'batch_id': str(batch.id),
+                    'deleted_count': deleted_count,
+                    'preserved_called_count': preserved_count,
+                },
+            )
+        return Response({
+            'batch_id': str(batch.id),
+            'status': batch.status,
+            'deleted_count': deleted_count,
+            'preserved_called_count': preserved_count,
+        })
 
     @action(detail=True, methods=['post'], url_path='toggle-lock')
     def toggle_lock(self, request, pk=None):
@@ -753,6 +852,42 @@ class LeadViewSet(viewsets.ModelViewSet):
             lead=lead,
             details={'outcome': outcome, 'call_log_id': str(call_log.id)},
         )
+
+        if outcome == 'callback':
+            from crm.models import ActivityLog as CrmActivityLog, Task as CrmTask
+            raw_cb = request.data.get('callback_at')
+            due_at = parse_datetime(str(raw_cb)) if raw_cb else None
+            if due_at is not None and timezone.is_naive(due_at):
+                due_at = timezone.make_aware(due_at, timezone.get_current_timezone())
+            if due_at is None:
+                due_at = timezone.now() + timedelta(hours=24)
+
+            cb_task = CrmTask.objects.create(
+                tenant=lead.tenant,
+                title=f"Callback: {lead.name or lead.phone}"[:200],
+                description=notes or f"Scheduled callback from campaign {lead.campaign.name}",
+                task_type='callback',
+                due_at=due_at,
+                priority='high',
+                status='pending',
+                assigned_to=request.user,
+                assigned_employee=caller_emp or lead.assigned_caller,
+                lead=lead,
+                source_call_log=call_log,
+            )
+            CrmActivityLog.objects.create(
+                tenant=lead.tenant,
+                actor=request.user,
+                activity_type='task',
+                subject=f"Auto-scheduled callback task for {lead.name or lead.phone}",
+                body=notes,
+                lead=lead,
+                metadata={
+                    'call_log_id': str(call_log.id),
+                    'task_id': str(cb_task.id),
+                    'outcome': 'callback',
+                },
+            )
         lead = Lead.objects.select_related(
             'campaign', 'campaign__group', 'assigned_caller', 'assigned_closer', 'called_by'
         ).prefetch_related('call_logs', 'stages').get(pk=lead.pk)

@@ -3,13 +3,14 @@ import secrets
 from django.shortcuts import get_object_or_404
 from django.utils.text import slugify
 from rest_framework import status, viewsets
+from rest_framework.decorators import action
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
 from crm.cache import get_cached_webform_schema
-from crm.models import ImportJob, WebForm
+from crm.models import ActivityLog, ImportJob, WebForm
 from crm.permissions import IsCRMManagerOrAdmin, IsCRMTenantMember
 from crm.serializers_forms import (
     ImportJobSerializer,
@@ -39,6 +40,45 @@ class WebFormViewSet(viewsets.ModelViewSet):
             base = slugify(serializer.validated_data.get('name', 'form')) or 'form'
             slug = f"{base}-{secrets.token_hex(3)}"
         serializer.save(tenant=tenant, slug=slug)
+
+    @action(detail=True, methods=['get'], url_path='submissions')
+    def submissions(self, request, pk=None):
+        form = self.get_object()
+        logs = (
+            ActivityLog.objects.filter(
+                tenant=form.tenant,
+                activity_type='system',
+                metadata__form_id=str(form.id),
+            )
+            .order_by('-created_at')[:50]
+        )
+        return Response([
+            {
+                'id': str(l.id),
+                'subject': l.subject,
+                'created_at': l.created_at,
+                'metadata': l.metadata,
+                'contact': str(l.contact_id) if l.contact_id else None,
+                'deal': str(l.deal_id) if l.deal_id else None,
+                'lead': str(l.lead_id) if l.lead_id else None,
+            }
+            for l in logs
+        ])
+
+    @action(detail=True, methods=['post'], url_path='test-submit')
+    def test_submit(self, request, pk=None):
+        form = self.get_object()
+        sample_payload = {
+            'data': request.data.get('data') or {
+                'name': 'QA Test Lead',
+                'phone': '+91 9000000001',
+                'email': 'qa-test@example.com',
+                'company': 'QA Test Co',
+            },
+            'utm': {'source': 'webform_test', 'is_test': True},
+        }
+        result = ingest_webhook_lead_task(sample_payload, str(form.id), '127.0.0.1')
+        return Response({'form_id': str(form.id), 'result': result}, status=status.HTTP_200_OK)
 
 
 class PublicWebFormSchemaAPIView(APIView):

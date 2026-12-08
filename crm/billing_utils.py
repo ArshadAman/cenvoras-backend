@@ -168,3 +168,104 @@ def render_agency_quote_pdf(quote) -> bytes:
     """Render an AgencyQuote as a vector PDF using Cenvora's Chromium PDF service."""
     html = render_agency_quote_html(quote)
     return render_html_to_vector_pdf(html)
+
+
+def render_agency_invoice_html(invoice) -> str:
+    """Render a GST-ready service/milestone AgencyInvoice HTML document."""
+    tenant = invoice.tenant
+    gst_split = split_gst_components(invoice.tax_total, getattr(tenant, 'state', ''), invoice.place_of_supply)
+    rows_html = []
+    for idx, item in enumerate(invoice.items.all(), start=1):
+        rows_html.append(
+            f"<tr>"
+            f"<td>{idx}</td>"
+            f"<td><strong>{escape(item.name)}</strong>"
+            f"{f'<div class=\"sub\">{escape(item.description)}</div>' if item.description else ''}</td>"
+            f"<td>{escape(item.sac_code)}</td>"
+            f"<td>{escape(item.get_billing_unit_display())}</td>"
+            f"<td class='num'>{item.quantity}</td>"
+            f"<td class='num'>{item.unit_price:,.2f}</td>"
+            f"<td class='num'>{item.gst_rate}%</td>"
+            f"<td class='num'>{item.line_total:,.2f}</td>"
+            f"</tr>"
+        )
+
+    client_name = ''
+    if invoice.account_id:
+        client_name = invoice.account.name
+    elif invoice.contact_id:
+        client_name = str(invoice.contact)
+
+    bank_parts = []
+    if getattr(tenant, 'bank_name', None):
+        bank_parts.append(f"Bank: {escape(tenant.bank_name)}")
+    if getattr(tenant, 'bank_account_number', None):
+        bank_parts.append(f"A/C: {escape(tenant.bank_account_number)}")
+    if getattr(tenant, 'bank_ifsc_code', None):
+        bank_parts.append(f"IFSC: {escape(tenant.bank_ifsc_code)}")
+    if getattr(tenant, 'bank_upi_id', None):
+        bank_parts.append(f"UPI: {escape(tenant.bank_upi_id)}")
+
+    return f"""<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<style>
+  body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; color: #111827; font-size: 12px; margin: 28px; }}
+  .header {{ display: flex; justify-content: space-between; border-bottom: 2px solid #111827; padding-bottom: 14px; margin-bottom: 18px; }}
+  .brand {{ font-size: 20px; font-weight: 800; }}
+  .meta {{ text-align: right; font-size: 11px; color: #4B5563; }}
+  .badge {{ display: inline-block; padding: 3px 8px; border-radius: 999px; background: #ECFDF5; color: #065F46; font-weight: 700; font-size: 10px; text-transform: uppercase; }}
+  table {{ width: 100%; border-collapse: collapse; margin-top: 16px; }}
+  th {{ background: #F3F4F6; text-align: left; padding: 8px; font-size: 11px; border-bottom: 1px solid #D1D5DB; }}
+  td {{ padding: 8px; border-bottom: 1px solid #E5E7EB; vertical-align: top; }}
+  .num {{ text-align: right; font-variant-numeric: tabular-nums; }}
+  .sub {{ font-size: 10px; color: #6B7280; margin-top: 2px; }}
+  .totals {{ width: 280px; margin-left: auto; margin-top: 16px; }}
+  .totals td {{ border: none; padding: 4px 8px; }}
+  .grand {{ font-size: 14px; font-weight: 800; border-top: 2px solid #111827 !important; }}
+  .bank {{ margin-top: 24px; padding: 12px; background: #F9FAFB; border: 1px solid #E5E7EB; border-radius: 8px; font-size: 11px; color: #374151; }}
+</style>
+</head>
+<body>
+  <div class="header">
+    <div>
+      <div class="brand">{escape(getattr(tenant, 'business_name', None) or tenant.username)}</div>
+      <div>{escape(getattr(tenant, 'business_address', '') or '')}</div>
+      {f"<div>GSTIN: {escape(tenant.gstin)}</div>" if getattr(tenant, 'gstin', None) else ""}
+    </div>
+    <div class="meta">
+      <div class="badge">Tax Invoice · {escape(invoice.get_invoice_type_display())}</div>
+      <div style="font-size:15px;font-weight:700;color:#111827;margin-top:4px;">{escape(invoice.invoice_number)}</div>
+      <div>Issue Date: {invoice.issue_date}</div>
+      <div>Due Date: {invoice.due_date}</div>
+    </div>
+  </div>
+  <div><strong>Billed To:</strong> {escape(client_name or 'Client')}</div>
+  {f"<div style='margin-top:4px;'><strong>Milestone:</strong> {escape(invoice.milestone_label)}</div>" if invoice.milestone_label else ""}
+  <table>
+    <thead>
+      <tr>
+        <th>#</th><th>Service / Scope</th><th>SAC</th><th>Unit</th><th class="num">Qty</th><th class="num">Rate ({escape(invoice.currency)})</th><th class="num">GST</th><th class="num">Total</th>
+      </tr>
+    </thead>
+    <tbody>
+      {''.join(rows_html)}
+    </tbody>
+  </table>
+  <table class="totals">
+    <tr><td>Subtotal</td><td class="num">{invoice.currency} {invoice.subtotal:,.2f}</td></tr>
+    {f"<tr><td>CGST</td><td class='num'>{invoice.currency} {gst_split['cgst']:,.2f}</td></tr><tr><td>SGST</td><td class='num'>{invoice.currency} {gst_split['sgst']:,.2f}</td></tr>" if gst_split['igst'] == 0 else f"<tr><td>IGST</td><td class='num'>{invoice.currency} {gst_split['igst']:,.2f}</td></tr>"}
+    <tr><td class="grand">Total</td><td class="num grand">{invoice.currency} {invoice.total_amount:,.2f}</td></tr>
+    <tr><td>Paid</td><td class="num">{invoice.currency} {invoice.amount_paid:,.2f}</td></tr>
+    <tr><td><strong>Balance Due</strong></td><td class="num"><strong>{invoice.currency} {invoice.balance_due:,.2f}</strong></td></tr>
+  </table>
+  {f"<div class='bank'><strong>Payment Details</strong><br/>{' &nbsp;|&nbsp; '.join(bank_parts)}</div>" if bank_parts else ""}
+</body>
+</html>"""
+
+
+def render_agency_invoice_pdf(invoice) -> bytes:
+    """Render an AgencyInvoice as a vector PDF using Cenvora's Chromium PDF service."""
+    html = render_agency_invoice_html(invoice)
+    return render_html_to_vector_pdf(html)

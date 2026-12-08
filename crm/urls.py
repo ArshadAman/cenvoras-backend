@@ -4,7 +4,12 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.routers import DefaultRouter
 
-from crm.views_billing import AgencyQuoteViewSet, PublicQuoteDetailAPIView, PublicQuoteRespondAPIView
+from crm.views_billing import (
+    AgencyInvoiceViewSet,
+    AgencyQuoteViewSet,
+    PublicQuoteDetailAPIView,
+    PublicQuoteRespondAPIView,
+)
 from crm.views_core import AccountViewSet, ContactViewSet, CustomFieldDefinitionViewSet
 from crm.views_onboarding import ApplyIndustryTemplateAPIView, CRMSettingsAPIView
 from crm.views_pipeline import ConvertLeadAPIView, DealViewSet, PipelineViewSet
@@ -24,6 +29,7 @@ router.register(r'contacts', ContactViewSet, basename='crm-contacts')
 router.register(r'pipelines', PipelineViewSet, basename='crm-pipelines')
 router.register(r'deals', DealViewSet, basename='crm-deals')
 router.register(r'quotes', AgencyQuoteViewSet, basename='crm-quotes')
+router.register(r'invoices', AgencyInvoiceViewSet, basename='crm-invoices')
 
 urlpatterns = [
     path('health/', crm_health, name='crm-health'),

@@ -4,6 +4,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.routers import DefaultRouter
 
+from crm.views_billing import AgencyQuoteViewSet, PublicQuoteDetailAPIView, PublicQuoteRespondAPIView
 from crm.views_core import AccountViewSet, ContactViewSet, CustomFieldDefinitionViewSet
 from crm.views_onboarding import ApplyIndustryTemplateAPIView, CRMSettingsAPIView
 from crm.views_pipeline import ConvertLeadAPIView, DealViewSet, PipelineViewSet
@@ -22,11 +23,14 @@ router.register(r'accounts', AccountViewSet, basename='crm-accounts')
 router.register(r'contacts', ContactViewSet, basename='crm-contacts')
 router.register(r'pipelines', PipelineViewSet, basename='crm-pipelines')
 router.register(r'deals', DealViewSet, basename='crm-deals')
+router.register(r'quotes', AgencyQuoteViewSet, basename='crm-quotes')
 
 urlpatterns = [
     path('health/', crm_health, name='crm-health'),
     path('settings/', CRMSettingsAPIView.as_view(), name='crm-settings'),
     path('onboarding/apply-template/', ApplyIndustryTemplateAPIView.as_view(), name='crm-apply-template'),
     path('leads/<uuid:lead_id>/convert/', ConvertLeadAPIView.as_view(), name='crm-lead-convert'),
+    path('public/quotes/<str:public_token>/', PublicQuoteDetailAPIView.as_view(), name='crm-public-quote-detail'),
+    path('public/quotes/<str:public_token>/respond/', PublicQuoteRespondAPIView.as_view(), name='crm-public-quote-respond'),
     path('', include(router.urls)),
 ]

@@ -5,6 +5,7 @@ from rest_framework.response import Response
 from rest_framework.routers import DefaultRouter
 
 from crm.views_core import AccountViewSet, ContactViewSet, CustomFieldDefinitionViewSet
+from crm.views_pipeline import ConvertLeadAPIView, DealViewSet, PipelineViewSet
 
 
 @api_view(['GET'])
@@ -18,8 +19,11 @@ router = DefaultRouter()
 router.register(r'custom-fields', CustomFieldDefinitionViewSet, basename='crm-custom-fields')
 router.register(r'accounts', AccountViewSet, basename='crm-accounts')
 router.register(r'contacts', ContactViewSet, basename='crm-contacts')
+router.register(r'pipelines', PipelineViewSet, basename='crm-pipelines')
+router.register(r'deals', DealViewSet, basename='crm-deals')
 
 urlpatterns = [
     path('health/', crm_health, name='crm-health'),
+    path('leads/<uuid:lead_id>/convert/', ConvertLeadAPIView.as_view(), name='crm-lead-convert'),
     path('', include(router.urls)),
 ]

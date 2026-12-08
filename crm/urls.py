@@ -19,6 +19,7 @@ from crm.views_engagement import (
     TaskViewSet,
 )
 from crm.views_forms import (
+    ImportJobViewSet,
     PublicWebFormSchemaAPIView,
     PublicWebFormSubmitAPIView,
     WebFormViewSet,
@@ -48,6 +49,7 @@ router.register(r'tasks', TaskViewSet, basename='crm-tasks')
 router.register(r'scripts', CallScriptViewSet, basename='crm-scripts')
 router.register(r'templates', MessageTemplateViewSet, basename='crm-templates')
 router.register(r'webforms', WebFormViewSet, basename='crm-webforms')
+router.register(r'imports', ImportJobViewSet, basename='crm-imports')
 
 urlpatterns = [
     path('health/', crm_health, name='crm-health'),

@@ -9,10 +9,14 @@ from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
 from crm.cache import get_cached_webform_schema
-from crm.models import WebForm
-from crm.permissions import IsCRMManagerOrAdmin
-from crm.serializers_forms import PublicWebFormSubmitSerializer, WebFormSerializer
-from crm.tasks import ingest_webhook_lead_task
+from crm.models import ImportJob, WebForm
+from crm.permissions import IsCRMManagerOrAdmin, IsCRMTenantMember
+from crm.serializers_forms import (
+    ImportJobSerializer,
+    PublicWebFormSubmitSerializer,
+    WebFormSerializer,
+)
+from crm.tasks import ingest_webhook_lead_task, process_bulk_lead_import
 from lead_ops.permissions import get_active_tenant
 
 
@@ -91,3 +95,18 @@ class WebhookLeadIngestAPIView(APIView):
         payload = request.data if isinstance(request.data, dict) else {}
         ingest_webhook_lead_task.delay(payload, str(form.id), source_ip)
         return Response({'status': 'accepted'}, status=status.HTTP_202_ACCEPTED)
+
+
+class ImportJobViewSet(viewsets.ModelViewSet):
+    serializer_class = ImportJobSerializer
+    permission_classes = [IsCRMTenantMember]
+    http_method_names = ['get', 'post', 'head', 'options']
+
+    def get_queryset(self):
+        tenant = get_active_tenant(self.request.user)
+        return ImportJob.objects.filter(tenant=tenant)
+
+    def perform_create(self, serializer):
+        tenant = get_active_tenant(self.request.user)
+        job = serializer.save(tenant=tenant, created_by=self.request.user)
+        process_bulk_lead_import.delay(str(job.id))

@@ -1,7 +1,7 @@
 from django.utils.text import slugify
 from rest_framework import serializers
 
-from crm.models import WebForm
+from crm.models import ImportJob, WebForm
 
 
 class WebFormSerializer(serializers.ModelSerializer):
@@ -49,3 +49,34 @@ class PublicWebFormSubmitSerializer(serializers.Serializer):
     data = serializers.DictField(required=False, default=dict)
     utm = serializers.DictField(required=False, default=dict)
     _hp = serializers.CharField(required=False, allow_blank=True, default='')
+
+
+class ImportJobSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = ImportJob
+        fields = [
+            'id',
+            'target_entity',
+            'campaign',
+            'file_url',
+            'column_mapping',
+            'status',
+            'total_rows',
+            'imported_count',
+            'skipped_count',
+            'error_count',
+            'error_report_url',
+            'created_at',
+            'completed_at',
+        ]
+        read_only_fields = [
+            'id',
+            'status',
+            'total_rows',
+            'imported_count',
+            'skipped_count',
+            'error_count',
+            'error_report_url',
+            'created_at',
+            'completed_at',
+        ]

@@ -1,4 +1,6 @@
+import hashlib
 import io
+import json
 import math
 import re
 from decimal import Decimal
@@ -9,6 +11,8 @@ from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.platypus import (
     SimpleDocTemplate, Paragraph, Table, TableStyle, Spacer, KeepTogether, HRFlowable
 )
+
+from cenvoras.cache_utils import CACHE_TTL_MEDIUM, cache_get_or_set, tenant_cache_key
 
 
 def safe_hex_color(hex_str, default_hex):
@@ -160,6 +164,64 @@ def get_logo_flowable(template, max_width=45 * mm, max_height=20 * mm):
     except Exception:
         return None
     return None
+
+
+def _build_pdf_cache_key(invoice_obj, tenant, document_type, template_data):
+    """Build a versioned Redis cache key that auto-invalidates on invoice or template changes."""
+    items_sig = []
+    try:
+        items_mgr = getattr(invoice_obj, 'items', None)
+        if items_mgr is not None:
+            for it in items_mgr.all():
+                items_sig.append((
+                    str(getattr(it, 'id', '')),
+                    str(getattr(it, 'quantity', '')),
+                    str(getattr(it, 'price', '')),
+                    str(getattr(it, 'amount', '')),
+                    str(getattr(it, 'tax', '')),
+                ))
+    except Exception:
+        pass
+
+    payload = {
+        'doc_type': document_type,
+        'id': str(getattr(invoice_obj, 'id', '')),
+        'num': str(
+            getattr(invoice_obj, 'invoice_number', None)
+            or getattr(invoice_obj, 'order_number', None)
+            or getattr(invoice_obj, 'quotation_number', None)
+            or getattr(invoice_obj, 'challan_number', None)
+            or ''
+        ),
+        'status': str(getattr(invoice_obj, 'status', '')),
+        'total': str(getattr(invoice_obj, 'total_amount', '')),
+        'round_off': str(getattr(invoice_obj, 'round_off', '')),
+        'updated': str(getattr(invoice_obj, 'updated_at', None) or getattr(invoice_obj, 'created_at', '')),
+        'items': items_sig,
+        'template': template_data or {},
+    }
+    digest = hashlib.sha256(
+        json.dumps(payload, sort_keys=True, default=str).encode('utf-8')
+    ).hexdigest()[:20]
+    tenant_id = getattr(tenant, 'id', tenant)
+    return tenant_cache_key('pdf', tenant_id, document_type, getattr(invoice_obj, 'id', 'doc'), digest)
+
+
+def get_or_render_invoice_pdf(invoice_obj, tenant, document_type='invoice', template_data=None):
+    """
+    Return cached ReportLab PDF bytes from Redis when available, otherwise render and cache.
+    """
+    key = _build_pdf_cache_key(invoice_obj, tenant, document_type, template_data)
+    return cache_get_or_set(
+        key,
+        CACHE_TTL_MEDIUM,
+        lambda: generate_invoice_pdf(
+            invoice_obj=invoice_obj,
+            tenant=tenant,
+            document_type=document_type,
+            template_data=template_data,
+        ),
+    )
 
 
 def generate_invoice_pdf(invoice_obj, tenant, document_type='invoice', template_data=None):

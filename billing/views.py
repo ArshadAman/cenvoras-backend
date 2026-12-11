@@ -497,8 +497,8 @@ def sales_invoice_pdf_download(request, pk):
             'layoutType': request.GET.get('layout_type', 'classic'),
         }
 
-    from billing.invoice_pdf_service import generate_invoice_pdf
-    pdf_bytes = generate_invoice_pdf(
+    from billing.invoice_pdf_service import get_or_render_invoice_pdf
+    pdf_bytes = get_or_render_invoice_pdf(
         invoice_obj=invoice,
         tenant=tenant,
         document_type='invoice',

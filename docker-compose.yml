@@ -28,7 +28,7 @@ services:
       redis:
         condition: service_healthy
       chromium:
-        condition: service_started
+        condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import socket; s=socket.socket(); s.settimeout(2); s.connect(('127.0.0.1', 8000)); s.close()\""]
       interval: 30s
@@ -62,6 +62,12 @@ services:
     restart: unless-stopped
     mem_limit: 300m
     cpus: "0.40"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:9222/json/version', timeout=2)\""]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
     logging:
       driver: json-file
       options:

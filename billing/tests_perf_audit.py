@@ -219,3 +219,22 @@ class ErpPerformanceAuditTests(TestCase):
             self.assertEqual(res2.status_code, status.HTTP_200_OK)
             self.assertEqual(res2.content, b"%PDF-1.4 mock-vector")
             self.assertEqual(mock_render.call_count, 1)
+
+    def test_cdp_resolves_hostname_and_sends_localhost_host_header(self):
+        from unittest.mock import MagicMock, patch
+        from billing import html_pdf_service
+
+        mock_resp = MagicMock()
+        mock_resp.status = 200
+        mock_resp.__enter__ = lambda s: mock_resp
+        mock_resp.__exit__ = lambda s, *a: None
+
+        with patch("socket.gethostbyname", return_value="172.18.0.5") as mock_dns, \
+             patch("urllib.request.urlopen", return_value=mock_resp) as mock_open:
+            ok = html_pdf_service.is_cdp_available(host="chromium", port=9222)
+
+        self.assertTrue(ok)
+        mock_dns.assert_called_once_with("chromium")
+        req_obj = mock_open.call_args[0][0]
+        self.assertEqual(req_obj.full_url, "http://172.18.0.5:9222/json/version")
+        self.assertEqual(req_obj.get_header("Host"), "localhost:9222")

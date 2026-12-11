@@ -124,11 +124,22 @@ class ChromiumDaemonManager:
 atexit.register(ChromiumDaemonManager.shutdown)
 
 
+def _resolve_cdp_ip(host=CDP_HOST):
+    """Resolve Docker service hostname (e.g. 'chromium') to an IP so Chromium DevTools accepts the connection."""
+    if not host or host in ('127.0.0.1', 'localhost', '::1'):
+        return host or '127.0.0.1'
+    try:
+        return socket.gethostbyname(host)
+    except Exception:
+        return host
+
+
 def is_cdp_available(host=CDP_HOST, port=CDP_PORT, timeout=0.5):
     """Check if the warm Chromium daemon is alive and responding on CDP port."""
     try:
-        url = f"http://{host}:{port}/json/version"
-        req = urllib.request.Request(url)
+        resolved_ip = _resolve_cdp_ip(host)
+        url = f"http://{resolved_ip}:{port}/json/version"
+        req = urllib.request.Request(url, headers={'Host': f'localhost:{port}'})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.status == 200
     except Exception:
@@ -194,12 +205,13 @@ def render_via_cdp(html_content, host=CDP_HOST, port=CDP_PORT, timeout=12):
     Waits for layout and bounded font settlement, completing in ~150-350ms with zero disk I/O.
     """
     html_content = _strip_blocking_external_links(html_content)
+    resolved_ip = _resolve_cdp_ip(host)
     target_id = None
     sock = None
     try:
         # 1. Create a blank page target in the warm browser (~10ms)
-        create_url = f"http://{host}:{port}/json/new?about:blank"
-        req = urllib.request.Request(create_url, method='PUT')
+        create_url = f"http://{resolved_ip}:{port}/json/new?about:blank"
+        req = urllib.request.Request(create_url, method='PUT', headers={'Host': f'localhost:{port}'})
         with urllib.request.urlopen(req, timeout=2.5) as resp:
             target = json.loads(resp.read().decode('utf-8'))
         target_id = target.get('id')
@@ -208,15 +220,18 @@ def render_via_cdp(html_content, host=CDP_HOST, port=CDP_PORT, timeout=12):
             raise RuntimeError("Chromium CDP did not return webSocketDebuggerUrl")
 
         # Extract WS path
-        host_port = f"{host}:{port}"
-        path = ws_url.split(host_port)[1] if host_port in ws_url else ws_url[ws_url.find('/devtools/page'):]
+        if '/devtools/' in ws_url:
+            path = ws_url[ws_url.find('/devtools/'):]
+        else:
+            host_port = f"{host}:{port}"
+            path = ws_url.split(host_port)[1] if host_port in ws_url else ws_url
 
         # 2. Open TCP socket and complete standard WebSocket RFC 6455 handshake (~5ms)
-        sock = socket.create_connection((host, port), timeout=timeout)
+        sock = socket.create_connection((resolved_ip, port), timeout=timeout)
         ws_key = base64.b64encode(os.urandom(16)).decode('ascii')
         handshake = (
             f"GET {path} HTTP/1.1\r\n"
-            f"Host: {host}:{port}\r\n"
+            f"Host: localhost:{port}\r\n"
             "Upgrade: websocket\r\n"
             "Connection: Upgrade\r\n"
             f"Sec-WebSocket-Key: {ws_key}\r\n"
@@ -298,8 +313,8 @@ def render_via_cdp(html_content, host=CDP_HOST, port=CDP_PORT, timeout=12):
         if target_id:
             try:
                 # Teardown page target immediately to keep browser RAM lean
-                close_url = f"http://{host}:{port}/json/close/{target_id}"
-                close_req = urllib.request.Request(close_url)
+                close_url = f"http://{resolved_ip}:{port}/json/close/{target_id}"
+                close_req = urllib.request.Request(close_url, headers={'Host': f'localhost:{port}'})
                 urllib.request.urlopen(close_req, timeout=1.5)
             except Exception:
                 pass
@@ -418,14 +433,24 @@ def render_html_to_vector_pdf(html_content, timeout_seconds=15):
 
     with _RENDER_SEMAPHORE:
         # Ensure warm daemon is ready (remote sidecar or local auto-spawn)
+        t0 = time.monotonic()
         daemon_ready = is_cdp_available() or (CDP_HOST == '127.0.0.1' and ChromiumDaemonManager.ensure_daemon_running())
         if daemon_ready:
             try:
-                return render_via_cdp(html_content, timeout=timeout_seconds)
+                pdf_bytes = render_via_cdp(html_content, timeout=timeout_seconds)
+                cdp_ms = int((time.monotonic() - t0) * 1000)
+                logger.info(f"[PDF-TIMING] cdp_ms={cdp_ms} cli_fallback=False bytes={len(pdf_bytes)}")
+                return pdf_bytes
             except Exception as e:
-                logger.warning(f"CDP warm render failed ({e}), attempting CLI fallback...")
+                logger.warning(f"[PDF-TIMING] CDP warm render failed ({e}), falling back to CLI...")
+        else:
+            logger.warning(f"[PDF-TIMING] CDP unavailable at {CDP_HOST}:{CDP_PORT}, falling back to CLI...")
 
-        return render_via_cli_subprocess(html_content, timeout_seconds=timeout_seconds)
+        t1 = time.monotonic()
+        pdf_bytes = render_via_cli_subprocess(html_content, timeout_seconds=timeout_seconds)
+        cli_ms = int((time.monotonic() - t1) * 1000)
+        logger.warning(f"[PDF-TIMING] cli_fallback=True cli_ms={cli_ms} bytes={len(pdf_bytes)}")
+        return pdf_bytes
 
 
 def get_or_render_html_pdf(html_content, tenant, document_type='invoice', invoice_obj=None, timeout_seconds=15):

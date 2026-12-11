@@ -352,7 +352,22 @@ def render_via_cdp(html_content, host=CDP_HOST, port=CDP_PORT, timeout=12):
                 raise RuntimeError(f"CDP printToPDF error: {res['error']}")
 
             pdf_base64 = res['result']['data']
-            return base64.b64decode(pdf_base64)
+            pdf_bytes = base64.b64decode(pdf_base64)
+
+            # Clear DOM/CSS from reused tab so Chromium doesn't accumulate memory across renders
+            try:
+                clear_id = state['next_id']
+                state['next_id'] = clear_id + 1
+                _send_ws_frame(sock, {
+                    'id': clear_id,
+                    'method': 'Page.setDocumentContent',
+                    'params': {'frameId': frame_id, 'html': '<html><body></body></html>'}
+                })
+                _recv_ws_msg(sock, target_id=clear_id, timeout=1.5)
+            except Exception:
+                _close_thread_cdp()
+
+            return pdf_bytes
         except Exception as exc:
             last_err = exc
             _close_thread_cdp()

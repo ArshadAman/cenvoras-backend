@@ -41,7 +41,7 @@ services:
     entrypoint: []
     command: ["python", "/app/scripts/cdp_proxy.py"]
     restart: unless-stopped
-    mem_limit: 300m
+    mem_limit: 450m
     cpus: "0.70"
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:9222/json/version', timeout=2)\""]

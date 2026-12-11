@@ -456,15 +456,21 @@ def sales_invoice_pdf_download(request, pk):
     from django.db.models import Q
 
     tenant = request.user.active_tenant
+    is_html_post = request.method == 'POST' and isinstance(request.data, dict) and bool(request.data.get('html'))
+
     try:
-        invoice = SalesInvoice.objects.select_related('customer', 'warehouse', 'created_by', 'meta').prefetch_related('items__product', 'items__product__meta', 'items__batch').get(
-            Q(pk=pk) & (Q(created_by=tenant) | Q(created_by__parent=tenant))
-        )
+        base_qs = SalesInvoice.objects.filter(Q(pk=pk) & (Q(created_by=tenant) | Q(created_by__parent=tenant)))
+        if is_html_post:
+            invoice = base_qs.only('id', 'invoice_number').get()
+        else:
+            invoice = base_qs.select_related('customer', 'warehouse', 'created_by', 'meta').prefetch_related(
+                'items__product', 'items__product__meta', 'items__batch'
+            ).get()
     except SalesInvoice.DoesNotExist:
         return Response({'error': 'Invoice not found.'}, status=status.HTTP_404_NOT_FOUND)
 
     # If client passed rendered HTML of the exact template preview, generate pixel-perfect vector PDF
-    if request.method == 'POST' and isinstance(request.data, dict) and request.data.get('html'):
+    if is_html_post:
         try:
             from billing.html_pdf_service import get_or_render_html_pdf
             pdf_bytes = get_or_render_html_pdf(

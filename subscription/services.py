@@ -216,7 +216,10 @@ def get_effective_plan_code(user: User) -> str:
 
 def invalidate_subscription_cache(user: User) -> None:
     tenant = get_tenant(user)
-    cache_delete_many(tenant_cache_key('subscription', tenant.id, 'entitlements'))
+    cache_delete_many(
+        tenant_cache_key('subscription', tenant.id, 'entitlements'),
+        tenant_cache_key('subscription', tenant.id, 'mw_gate'),
+    )
 
 
 def get_effective_limit(user: User, field_name: str, default: int = -1) -> int:

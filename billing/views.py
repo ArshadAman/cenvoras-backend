@@ -1,7 +1,8 @@
 from decimal import Decimal
 
 from django.db import DatabaseError, ProgrammingError, transaction
-from django.db.models import Sum
+from django.db.models import Count, DecimalField, Exists, ExpressionWrapper, F, OuterRef, Q, Sum, Value
+from django.db.models.functions import Coalesce
 from django.utils import timezone
 from rest_framework import serializers, status
 from rest_framework.decorators import api_view, permission_classes
@@ -9,10 +10,11 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 import logging
 
+from cenvoras.pagination import StandardResultsSetPagination
 from inventory.serializers import ProductSerializer
 
-from .models import PurchaseBill, PurchaseBillItem, SalesInvoice, PurchaseOrder
-from .serializers import PurchaseBillSerializer, SalesInvoiceSerializer
+from .models import PurchaseBill, PurchaseBillItem, SalesInvoice, SalesInvoiceItem, PurchaseOrder
+from .serializers import PurchaseBillSerializer, SalesInvoiceListSerializer, SalesInvoiceSerializer
 from .serializers_purchase_order import PurchaseOrderSerializer
 
 
@@ -44,18 +46,24 @@ def purchase_bill_list_create(request):
 
         bills = (
             PurchaseBill.objects.filter(created_by=tenant)
+            .select_related('vendor', 'warehouse', 'created_by')
             .order_by('-bill_number', '-created_at')
             .prefetch_related('items__product')
         )
         vendor_filter = request.GET.get('vendor')
         if vendor_filter:
-            from django.db.models import Q
             from .models import Vendor
             vend_obj = Vendor.objects.filter(id=vendor_filter, created_by=tenant).first()
             if vend_obj and vend_obj.name:
                 bills = bills.filter(Q(vendor_id=vendor_filter) | Q(vendor__id=vendor_filter) | Q(vendor_name__iexact=vend_obj.name))
             else:
                 bills = bills.filter(Q(vendor_id=vendor_filter) | Q(vendor__id=vendor_filter))
+
+        paginator = StandardResultsSetPagination()
+        page = paginator.paginate_queryset(bills, request)
+        if page is not None:
+            serializer = PurchaseBillSerializer(page, many=True)
+            return paginator.get_paginated_response(serializer.data)
 
         serializer = PurchaseBillSerializer(bills, many=True)
         return Response({'success': True, 'data': serializer.data})
@@ -167,18 +175,24 @@ def purchase_order_list_create(request):
     if request.method == 'GET':
         orders = (
             PurchaseOrder.objects.filter(created_by=tenant)
+            .select_related('vendor', 'created_by')
             .order_by('-po_number', '-created_at')
             .prefetch_related('items__product')
         )
         vendor_filter = request.GET.get('vendor')
         if vendor_filter:
-            from django.db.models import Q
             from .models import Vendor
             vend_obj = Vendor.objects.filter(id=vendor_filter, created_by=tenant).first()
             if vend_obj and vend_obj.name:
                 orders = orders.filter(Q(vendor_id=vendor_filter) | Q(vendor__id=vendor_filter))
             else:
                 orders = orders.filter(vendor_id=vendor_filter)
+        paginator = StandardResultsSetPagination()
+        page = paginator.paginate_queryset(orders, request)
+        if page is not None:
+            serializer = PurchaseOrderSerializer(page, many=True)
+            return paginator.get_paginated_response(serializer.data)
+
         serializer = PurchaseOrderSerializer(orders, many=True)
         return Response({'success': True, 'data': serializer.data})
 
@@ -297,14 +311,35 @@ def sales_invoice_list_create(request):
 
     if request.method == 'GET':
         try:
-            from django.db.models import Q
+            allowed_orderings = {
+                'invoice_number', '-invoice_number',
+                'invoice_date', '-invoice_date',
+                'total_amount', '-total_amount',
+                'customer_name', '-customer_name',
+                'created_at', '-created_at',
+                'status', '-status',
+            }
+            raw_ordering = (request.GET.get('ordering') or '').strip()
+            order_by = [raw_ordering, '-created_at'] if raw_ordering in allowed_orderings else ['-invoice_number', '-created_at']
+
+            untaxed_expr = ExpressionWrapper(
+                F('items__quantity') * F('items__price') * (Value(Decimal('1.00')) - Coalesce(F('items__discount'), Value(Decimal('0.00'))) / Value(Decimal('100.00'))),
+                output_field=DecimalField(max_digits=14, decimal_places=2),
+            )
             invoices = (
                 SalesInvoice.objects.filter(
                     Q(created_by=tenant) | Q(created_by__parent=tenant)
                 )
-                .select_related('customer', 'warehouse', 'created_by', 'meta')
-                .prefetch_related('items__product', 'items__product__meta', 'items__batch', 'source_delivery_challans__items__product')
-                .order_by('-invoice_number', '-created_at')
+                .select_related('customer', 'warehouse', 'created_by')
+                .annotate(
+                    item_count=Count('items', distinct=True),
+                    untaxed_amount=Coalesce(
+                        Sum(untaxed_expr, filter=Q(items__row_type='item')),
+                        Value(Decimal('0.00')),
+                        output_field=DecimalField(max_digits=14, decimal_places=2),
+                    ),
+                )
+                .order_by(*order_by)
             )
             customer_id = request.GET.get('customer')
             if customer_id:
@@ -324,17 +359,28 @@ def sales_invoice_list_create(request):
 
             search_query = request.GET.get('search', '').strip()
             if search_query:
+                item_match = SalesInvoiceItem.objects.filter(
+                    sales_invoice=OuterRef('pk'),
+                ).filter(
+                    Q(product__name__icontains=search_query) |
+                    Q(description__icontains=search_query)
+                )
                 invoices = invoices.filter(
                     Q(invoice_number__icontains=search_query) |
                     Q(customer_name__icontains=search_query) |
                     Q(customer__name__icontains=search_query) |
                     Q(po_number__icontains=search_query) |
                     Q(challan_number__icontains=search_query) |
-                    Q(items__product__name__icontains=search_query) |
-                    Q(items__description__icontains=search_query)
-                ).distinct()
+                    Exists(item_match)
+                )
 
-            serializer = SalesInvoiceSerializer(invoices, many=True)
+            paginator = StandardResultsSetPagination()
+            page = paginator.paginate_queryset(invoices, request)
+            if page is not None:
+                serializer = SalesInvoiceListSerializer(page, many=True)
+                return paginator.get_paginated_response(serializer.data)
+
+            serializer = SalesInvoiceListSerializer(invoices, many=True)
             return Response(serializer.data)
         except (ProgrammingError, DatabaseError) as exc:
             return Response(
@@ -399,7 +445,7 @@ def sales_invoice_detail(request, pk):
     except SalesInvoice.DoesNotExist:
         return Response({'error': 'Not found.'}, status=status.HTTP_404_NOT_FOUND)
 
-    serializer = SalesInvoiceSerializer(invoice)
+    serializer = SalesInvoiceSerializer(invoice, context={'request': request})
     return Response(serializer.data)
 
 

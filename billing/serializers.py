@@ -312,6 +312,16 @@ class PurchaseBillSerializer(TenantScopedSerializerMixin, serializers.ModelSeria
             rcm_bill = data.get('is_reverse_charge', getattr(self.instance, 'is_reverse_charge', False))
             if lock_unregistered_line_tax(gstin, rcm_bill, items):
                 self._tax_locked_unregistered = True
+
+        # Store-level RBAC: ensure staff can only receive purchases into allowed warehouses
+        wh = data.get('warehouse', getattr(self.instance, 'warehouse', None))
+        if request and getattr(request, 'user', None) and wh:
+            from users.warehouse_access import user_can_access_warehouse
+            wh_id = wh.id if hasattr(wh, 'id') else wh
+            if not user_can_access_warehouse(request.user, wh_id):
+                raise serializers.ValidationError({
+                    'warehouse': 'You are not authorized to record purchases for this warehouse/store.'
+                })
         return data
 
     @classmethod
@@ -916,22 +926,35 @@ class SalesInvoiceItemSerializer(TenantScopedSerializerMixin, UQCQuantityMixin, 
         # FEFO Logic: Auto-select batch if not provided
         if ('batch' not in data or not data.get('batch')) and product:
             print(f"DEBUG SalesInvoiceItemSerializer: No batch provided for {product.name}, attempting FEFO selection")
-            # Find batch with earliest expiry that has stock > 0
-            # Note: We filter by is_active=True to properly exclude deleted/blocked batches
-            best_batch = ProductBatch.objects.filter(
-                product=product, 
-                is_active=True,
-                stock_points__quantity__gt=0
-            ).order_by('expiry_date').first()
+            from django.db.models import Q
+            from django.utils import timezone
+            today = timezone.localdate()
+            # Find released, non-expired batch with earliest expiry that has stock > 0
+            best_batch = (
+                ProductBatch.objects.filter(
+                    product=product,
+                    is_active=True,
+                    stock_points__quantity__gt=0,
+                )
+                .exclude(quality_status='quarantine')
+                .filter(Q(expiry_date__isnull=True) | Q(expiry_date__gte=today))
+                .order_by('expiry_date')
+                .first()
+            )
             
             if best_batch:
                 print(f"DEBUG SalesInvoiceItemSerializer: FEFO selected batch {best_batch.batch_number} (Exp: {best_batch.expiry_date})")
                 data['batch'] = best_batch.id
             else:
-                 # Fallback: Try to find ANY active batch, even if stock is 0 (to record the sale against something)
-                 # Or just leave it null (Global stock)
+                 # Fallback: Try to find ANY released, non-expired active batch, even if stock is 0
                  print("DEBUG SalesInvoiceItemSerializer: No suitable batch found with stock. Checking any active batch.")
-                 any_batch = ProductBatch.objects.filter(product=product, is_active=True).order_by('expiry_date').first()
+                 any_batch = (
+                     ProductBatch.objects.filter(product=product, is_active=True)
+                     .exclude(quality_status='quarantine')
+                     .filter(Q(expiry_date__isnull=True) | Q(expiry_date__gte=today))
+                     .order_by('expiry_date')
+                     .first()
+                 )
                  if any_batch:
                      data['batch'] = any_batch.id
                      print(f"DEBUG SalesInvoiceItemSerializer: Fallback selected batch {any_batch.batch_number}")
@@ -950,6 +973,71 @@ class SalesInvoiceItemSerializer(TenantScopedSerializerMixin, UQCQuantityMixin, 
             error_msg = f'Error in parent serializer validation: {str(e)}'
             print("DEBUG SalesInvoiceItemSerializer: Super call error -", error_msg)
             raise serializers.ValidationError({'non_field_errors': [error_msg]})
+
+class SalesInvoiceListSerializer(TenantScopedSerializerMixin, serializers.ModelSerializer):
+    """Lean serializer for SalesInvoice list views: avoids nested items and N+1 queries."""
+    created_by = serializers.PrimaryKeyRelatedField(read_only=True)
+    customer_details = serializers.SerializerMethodField(read_only=True)
+    tax_type = serializers.SerializerMethodField(read_only=True)
+    display_number = serializers.SerializerMethodField(read_only=True)
+    item_count = serializers.IntegerField(read_only=True, default=0)
+    untaxed_amount = serializers.DecimalField(max_digits=14, decimal_places=2, read_only=True, default=Decimal('0.00'))
+
+    class Meta:
+        model = SalesInvoice
+        fields = [
+            'id', 'customer_name', 'customer_details', 'customer_address',
+            'invoice_number', 'display_number', 'invoice_date', 'due_date',
+            'po_number', 'po_date', 'challan_number', 'challan_date',
+            'delivery_address', 'place_of_supply', 'gst_treatment',
+            'journal', 'warehouse', 'status', 'total_amount', 'untaxed_amount',
+            'amount_paid', 'payment_status', 'round_off', 'additional_charges',
+            'is_reverse_charge', 'created_by', 'created_at', 'tax_type', 'item_count',
+        ]
+
+    def get_customer_details(self, instance):
+        customer = getattr(instance, 'customer', None)
+        if not customer:
+            return None
+        return {
+            'id': str(customer.id) if getattr(customer, 'id', None) else None,
+            'name': getattr(customer, 'name', None),
+            'email': getattr(customer, 'email', None),
+            'phone': getattr(customer, 'phone', None),
+            'address': getattr(customer, 'address', None),
+            'gstin': getattr(customer, 'gstin', None),
+            'state': getattr(customer, 'state', None),
+        }
+
+    def get_tax_type(self, instance):
+        from billing.gst_utils import get_seller_state_code, get_pos_state_code
+        seller_state_code = get_seller_state_code(instance.created_by)
+        pos = instance.place_of_supply
+        if not pos and instance.customer:
+            pos = getattr(instance.customer, 'state', None)
+        pos_code = get_pos_state_code(pos, fallback_state=seller_state_code)
+        return 'igst' if seller_state_code != pos_code else 'cgst_sgst'
+
+    def get_display_number(self, instance):
+        from billing.sequence_service import display_document_number
+        return display_document_number(instance.invoice_number)
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        customer = getattr(instance, 'customer', None)
+        cust_id = (
+            str(customer.id) if customer and getattr(customer, 'id', None)
+            else (str(instance.customer_id) if getattr(instance, 'customer_id', None) else None)
+        )
+        data['customer'] = cust_id
+        data['customer_id'] = cust_id
+        data['customer_email'] = getattr(customer, 'email', None) if customer else None
+        data['customer_phone'] = getattr(customer, 'phone', None) if customer else None
+        data['customer_address'] = getattr(instance, 'customer_address', None) or (getattr(customer, 'address', None) if customer else None)
+        data['customer_gstin'] = getattr(customer, 'gstin', None) if customer else None
+        data['additional_charges'] = getattr(instance, 'additional_charges', []) or []
+        return data
+
 
 class SalesInvoiceSerializer(TenantScopedSerializerMixin, serializers.ModelSerializer):
     items = SalesInvoiceItemSerializer(many=True, required=False)
@@ -1038,7 +1126,10 @@ class SalesInvoiceSerializer(TenantScopedSerializerMixin, serializers.ModelSeria
         if getattr(instance, 'is_challan_converted', False):
             return True
         related_manager = getattr(instance, 'source_delivery_challans', None)
-        return bool(related_manager is not None and related_manager.exists())
+        if related_manager is None:
+            return False
+        # Use .all() instead of .exists() so Django reuses the prefetch_related cache
+        return len(list(related_manager.all())) > 0
 
     def get_challan_item_totals(self, instance):
         if not self.get_has_linked_challans(instance):
@@ -1211,6 +1302,40 @@ class SalesInvoiceSerializer(TenantScopedSerializerMixin, serializers.ModelSeria
                         f"Credit Limit Exceeded! Current Balance: {customer.current_balance}, Limit: {customer.credit_limit}. "
                         f"This invoice would take balance to {new_balance}."
                     )
+
+        # Store-level RBAC: ensure staff can only bill from their assigned warehouse/store
+        wh = data.get('warehouse', getattr(self.instance, 'warehouse', None))
+        if _req_user is not None and wh:
+            from users.warehouse_access import user_can_access_warehouse
+            wh_id = wh.id if hasattr(wh, 'id') else wh
+            if not user_can_access_warehouse(_req_user, wh_id):
+                raise serializers.ValidationError({
+                    'warehouse': 'You are not authorized to bill from this warehouse/store.'
+                })
+
+        # Pharma safety guards: block quarantined and expired batches on finalized invoices
+        if _status != 'draft' and items:
+            from django.utils import timezone
+            init_data = getattr(self, 'initial_data', {}) or {}
+            allow_expired = str(init_data.get('allow_expired_batch', '')).strip().lower() in ('1', 'true', 'yes', 'on')
+            ref_date = data.get('invoice_date') or getattr(self.instance, 'invoice_date', None) or timezone.localdate()
+            batch_errors = []
+            for it in items:
+                if (it.get('row_type') or 'item') == 'note':
+                    continue
+                batch_obj = it.get('batch')
+                if not batch_obj:
+                    continue
+                if getattr(batch_obj, 'quality_status', 'released') == 'quarantine':
+                    batch_errors.append(
+                        f"{batch_obj.product.name} (Batch {batch_obj.batch_number}): batch is in quarantine and cannot be billed."
+                    )
+                elif not allow_expired and getattr(batch_obj, 'expiry_date', None) and batch_obj.expiry_date < ref_date:
+                    batch_errors.append(
+                        f"{batch_obj.product.name} (Batch {batch_obj.batch_number}): expired on {batch_obj.expiry_date.isoformat()} and cannot be billed."
+                    )
+            if batch_errors:
+                raise serializers.ValidationError({'items': batch_errors})
         return data
 
     def to_internal_value(self, data):

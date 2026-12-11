@@ -151,7 +151,7 @@ if os.environ.get('USE_SQLITE', 'False').lower() == 'true':
         'default': {
             'ENGINE': 'django.db.backends.sqlite3',
             'NAME': BASE_DIR / 'db.sqlite3',
-            'ATOMIC_REQUESTS': True,
+            'ATOMIC_REQUESTS': os.environ.get('DB_ATOMIC_REQUESTS', 'False').lower() == 'true',
         }
     }
 else:
@@ -163,7 +163,7 @@ else:
             'PASSWORD': os.environ.get('POSTGRES_PASSWORD', 'cenvoras_password'),
             'HOST': os.environ.get('POSTGRES_HOST', 'localhost'),  # 'localhost' for local dev, 'db' for docker
             'PORT': os.environ.get('POSTGRES_PORT', '5432'),
-            'ATOMIC_REQUESTS': True,
+            'ATOMIC_REQUESTS': os.environ.get('DB_ATOMIC_REQUESTS', 'False').lower() == 'true',
             'CONN_MAX_AGE': int(os.environ.get('CONN_MAX_AGE', 60)),
             'CONN_HEALTH_CHECKS': True,
             'OPTIONS': {
@@ -256,7 +256,7 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 # REST Framework configuration (basic, can be extended)
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': (
-        'rest_framework_simplejwt.authentication.JWTAuthentication',
+        'cenvoras.auth.CachedJWTAuthentication',
     ),
     'DEFAULT_FILTER_BACKENDS': [
         'django_filters.rest_framework.DjangoFilterBackend',

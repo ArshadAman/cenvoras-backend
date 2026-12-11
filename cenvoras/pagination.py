@@ -12,6 +12,18 @@ class StandardResultsSetPagination(PageNumberPagination):
     page_size_query_param = 'page_size'
     max_page_size = 1000
 
+    def get_page_size(self, request):
+        if self.page_size_query_param:
+            raw = request.query_params.get(self.page_size_query_param) or request.query_params.get('limit')
+            if raw is not None:
+                try:
+                    size = int(raw)
+                    if size > 0:
+                        return min(size, self.max_page_size)
+                except (ValueError, TypeError):
+                    pass
+        return self.page_size
+
     def get_paginated_response(self, data):
         return Response({
             'count': self.page.paginator.count,

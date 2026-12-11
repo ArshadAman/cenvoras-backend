@@ -39,26 +39,7 @@ services:
   chromium:
     build: .
     entrypoint: []
-    command:
-      - chromium
-      - --headless=new
-      - --remote-debugging-port=9222
-      - --remote-debugging-address=0.0.0.0
-      - --remote-allow-origins=*
-      - --no-sandbox
-      - --disable-gpu
-      - --disable-dev-shm-usage
-      - --disable-software-rasterizer
-      - --disable-background-networking
-      - --disable-default-apps
-      - --disable-extensions
-      - --disable-sync
-      - --disable-translate
-      - --mute-audio
-      - --hide-scrollbars
-      - --no-first-run
-      - --no-default-browser-check
-      - --user-data-dir=/tmp/chromium-daemon-data
+    command: ["python", "/app/scripts/cdp_proxy.py"]
     restart: unless-stopped
     mem_limit: 300m
     cpus: "0.40"

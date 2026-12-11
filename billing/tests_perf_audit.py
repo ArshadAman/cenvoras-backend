@@ -183,3 +183,39 @@ class ErpPerformanceAuditTests(TestCase):
             self.assertEqual(res2.status_code, status.HTTP_200_OK)
             self.assertEqual(res2.content, res1.content)
             self.assertEqual(spy_render.call_count, 1)
+
+    def test_html_vector_pdf_strips_external_fonts_and_caches(self):
+        from unittest.mock import patch
+        from billing import html_pdf_service
+
+        self._create_invoices(1)
+        inv = SalesInvoice.objects.filter(created_by=self.tenant).first()
+        html_with_gfont = (
+            '<html><head>'
+            '<link href="https://fonts.googleapis.com/css2?family=Inter&display=swap" rel="stylesheet">'
+            '</head><body><div>Invoice</div></body></html>'
+        )
+
+        with patch(
+            "billing.html_pdf_service.render_html_to_vector_pdf",
+            return_value=b"%PDF-1.4 mock-vector",
+        ) as mock_render:
+            res1 = self.client.post(
+                f"/api/billing/sales-invoices/{inv.id}/pdf/",
+                {"html": html_with_gfont},
+                format="json",
+            )
+            self.assertEqual(res1.status_code, status.HTTP_200_OK)
+            self.assertEqual(res1.content, b"%PDF-1.4 mock-vector")
+            self.assertEqual(mock_render.call_count, 1)
+            passed_html = mock_render.call_args[0][0]
+            self.assertNotIn("fonts.googleapis.com", passed_html)
+
+            res2 = self.client.post(
+                f"/api/billing/sales-invoices/{inv.id}/pdf/",
+                {"html": html_with_gfont},
+                format="json",
+            )
+            self.assertEqual(res2.status_code, status.HTTP_200_OK)
+            self.assertEqual(res2.content, b"%PDF-1.4 mock-vector")
+            self.assertEqual(mock_render.call_count, 1)

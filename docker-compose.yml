@@ -12,6 +12,8 @@ services:
       - CELERY_RESULT_BACKEND=redis://redis:6379/0
       - CONN_MAX_AGE=60
       - ENABLE_WEB_CHROMIUM=false
+      - CHROME_CDP_HOST=chromium
+      - CHROME_CDP_PORT=9222
     restart: unless-stopped
     mem_limit: 650m
     cpus: "0.60"
@@ -25,12 +27,46 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      chromium:
+        condition: service_started
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import socket; s=socket.socket(); s.settimeout(2); s.connect(('127.0.0.1', 8000)); s.close()\""]
       interval: 30s
       timeout: 5s
       retries: 5
       start_period: 45s
+
+  chromium:
+    build: .
+    entrypoint: []
+    command:
+      - chromium
+      - --headless=new
+      - --remote-debugging-port=9222
+      - --remote-debugging-address=0.0.0.0
+      - --remote-allow-origins=*
+      - --no-sandbox
+      - --disable-gpu
+      - --disable-dev-shm-usage
+      - --disable-software-rasterizer
+      - --disable-background-networking
+      - --disable-default-apps
+      - --disable-extensions
+      - --disable-sync
+      - --disable-translate
+      - --mute-audio
+      - --hide-scrollbars
+      - --no-first-run
+      - --no-default-browser-check
+      - --user-data-dir=/tmp/chromium-daemon-data
+    restart: unless-stopped
+    mem_limit: 300m
+    cpus: "0.40"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "2"
 
   redis:
     image: redis:7-alpine

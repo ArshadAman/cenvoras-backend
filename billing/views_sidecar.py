@@ -1319,8 +1319,13 @@ def delivery_challan_pdf_download(request, pk):
     # If client passed rendered HTML of the exact template preview, generate pixel-perfect vector PDF
     if request.method == 'POST' and isinstance(request.data, dict) and request.data.get('html'):
         try:
-            from billing.html_pdf_service import render_html_to_vector_pdf
-            pdf_bytes = render_html_to_vector_pdf(request.data['html'])
+            from billing.html_pdf_service import get_or_render_html_pdf
+            pdf_bytes = get_or_render_html_pdf(
+                request.data['html'],
+                tenant=tenant,
+                document_type='delivery_challan',
+                invoice_obj=challan,
+            )
             filename = f"delivery-challan-{challan.challan_number or challan.id}.pdf"
             response = HttpResponse(pdf_bytes, content_type='application/pdf')
             response['Content-Disposition'] = f'attachment; filename="{filename}"'
@@ -1766,8 +1771,13 @@ def quotation_pdf_download(request, pk):
     # If client passed rendered HTML of the exact template preview, generate pixel-perfect vector PDF
     if request.method == 'POST' and isinstance(request.data, dict) and request.data.get('html'):
         try:
-            from billing.html_pdf_service import render_html_to_vector_pdf
-            pdf_bytes = render_html_to_vector_pdf(request.data['html'])
+            from billing.html_pdf_service import get_or_render_html_pdf
+            pdf_bytes = get_or_render_html_pdf(
+                request.data['html'],
+                tenant=tenant,
+                document_type='quotation',
+                invoice_obj=quotation,
+            )
             filename = f"quotation-{quotation.quotation_number or quotation.id}.pdf"
             response = HttpResponse(pdf_bytes, content_type='application/pdf')
             response['Content-Disposition'] = f'attachment; filename="{filename}"'
@@ -1830,8 +1840,13 @@ def sales_order_pdf_download(request, pk):
     # If client passed rendered HTML of the exact template preview, generate pixel-perfect vector PDF
     if request.method == 'POST' and isinstance(request.data, dict) and request.data.get('html'):
         try:
-            from billing.html_pdf_service import render_html_to_vector_pdf
-            pdf_bytes = render_html_to_vector_pdf(request.data['html'])
+            from billing.html_pdf_service import get_or_render_html_pdf
+            pdf_bytes = get_or_render_html_pdf(
+                request.data['html'],
+                tenant=tenant,
+                document_type='sales_order',
+                invoice_obj=order,
+            )
             filename = f"proforma-invoice-{order.order_number or order.id}.pdf"
             response = HttpResponse(pdf_bytes, content_type='application/pdf')
             response['Content-Disposition'] = f'attachment; filename="{filename}"'

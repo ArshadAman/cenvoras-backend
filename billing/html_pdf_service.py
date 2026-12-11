@@ -134,7 +134,7 @@ def _resolve_cdp_ip(host=CDP_HOST):
         return host
 
 
-def is_cdp_available(host=CDP_HOST, port=CDP_PORT, timeout=0.5):
+def is_cdp_available(host=CDP_HOST, port=CDP_PORT, timeout=1.5):
     """Check if the warm Chromium daemon is alive and responding on CDP port."""
     try:
         resolved_ip = _resolve_cdp_ip(host)
@@ -142,7 +142,8 @@ def is_cdp_available(host=CDP_HOST, port=CDP_PORT, timeout=0.5):
         req = urllib.request.Request(url, headers={'Host': f'localhost:{port}'})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.status == 200
-    except Exception:
+    except Exception as e:
+        logger.warning(f"[PDF-TIMING] is_cdp_available({host}:{port}) failed: {e}")
         return False
 
 

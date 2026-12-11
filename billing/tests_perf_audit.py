@@ -153,3 +153,33 @@ class ErpPerformanceAuditTests(TestCase):
         self.assertEqual(po_res.status_code, status.HTTP_200_OK)
         self.assertEqual(po_res.data["count"], 17)
         self.assertEqual(len(po_res.data["results"]), 7)
+
+    def test_sales_invoice_pdf_reportlab_and_cache(self):
+        from unittest.mock import patch
+        from billing import invoice_pdf_service
+
+        self._create_invoices(1)
+        inv = SalesInvoice.objects.filter(created_by=self.tenant).first()
+
+        with patch(
+            "billing.invoice_pdf_service.generate_invoice_pdf",
+            wraps=invoice_pdf_service.generate_invoice_pdf,
+        ) as spy_render:
+            res1 = self.client.post(
+                f"/api/billing/sales-invoices/{inv.id}/pdf/",
+                {"template": {"layoutType": "classic"}},
+                format="json",
+            )
+            self.assertEqual(res1.status_code, status.HTTP_200_OK)
+            self.assertEqual(res1["Content-Type"], "application/pdf")
+            self.assertTrue(res1.content.startswith(b"%PDF-"))
+            self.assertEqual(spy_render.call_count, 1)
+
+            res2 = self.client.post(
+                f"/api/billing/sales-invoices/{inv.id}/pdf/",
+                {"template": {"layoutType": "classic"}},
+                format="json",
+            )
+            self.assertEqual(res2.status_code, status.HTTP_200_OK)
+            self.assertEqual(res2.content, res1.content)
+            self.assertEqual(spy_render.call_count, 1)

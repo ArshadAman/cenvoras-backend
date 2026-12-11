@@ -399,6 +399,9 @@ def render_html_to_vector_pdf(html_content, timeout_seconds=15):
     - Automatically falls back to CLI Chromium process if CDP communication fails
     - Protected by Semaphore(4) against memory starvation under concurrent load
     """
+    if os.environ.get('ENABLE_WEB_CHROMIUM', 'true').lower() == 'false' and CDP_HOST == '127.0.0.1':
+        raise RuntimeError("Local Chromium PDF rendering is disabled (ENABLE_WEB_CHROMIUM=false).")
+
     with _RENDER_SEMAPHORE:
         # Ensure warm daemon is ready
         daemon_ready = is_cdp_available() or ChromiumDaemonManager.ensure_daemon_running()

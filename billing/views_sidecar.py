@@ -1350,8 +1350,8 @@ def delivery_challan_pdf_download(request, pk):
             'layoutType': request.GET.get('layout_type', 'classic'),
         }
 
-    from billing.invoice_pdf_service import generate_invoice_pdf
-    pdf_bytes = generate_invoice_pdf(
+    from billing.invoice_pdf_service import get_or_render_invoice_pdf
+    pdf_bytes = get_or_render_invoice_pdf(
         invoice_obj=challan,
         tenant=tenant,
         document_type='delivery_challan',
@@ -1797,8 +1797,8 @@ def quotation_pdf_download(request, pk):
             'layoutType': request.GET.get('layout_type', 'classic'),
         }
 
-    from billing.invoice_pdf_service import generate_invoice_pdf
-    pdf_bytes = generate_invoice_pdf(
+    from billing.invoice_pdf_service import get_or_render_invoice_pdf
+    pdf_bytes = get_or_render_invoice_pdf(
         invoice_obj=quotation,
         tenant=tenant,
         document_type='quotation',
@@ -1861,8 +1861,8 @@ def sales_order_pdf_download(request, pk):
             'layoutType': request.GET.get('layout_type', 'classic'),
         }
 
-    from billing.invoice_pdf_service import generate_invoice_pdf
-    pdf_bytes = generate_invoice_pdf(
+    from billing.invoice_pdf_service import get_or_render_invoice_pdf
+    pdf_bytes = get_or_render_invoice_pdf(
         invoice_obj=order,
         tenant=tenant,
         document_type='sales_order',

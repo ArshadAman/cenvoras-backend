@@ -1309,15 +1309,18 @@ def delivery_challan_pdf_download(request, pk):
     from django.db.models import Q
 
     tenant = request.user.active_tenant
+    is_html_post = request.method == 'POST' and isinstance(request.data, dict) and bool(request.data.get('html'))
     try:
-        challan = DeliveryChallan.objects.select_related('customer', 'warehouse', 'sales_order', 'created_by').prefetch_related('items__product', 'items__product__meta', 'items__batch').get(
-            Q(pk=pk) & (Q(created_by=tenant) | Q(created_by__parent=tenant))
-        )
+        base_qs = DeliveryChallan.objects.filter(Q(pk=pk) & (Q(created_by=tenant) | Q(created_by__parent=tenant)))
+        if is_html_post:
+            challan = base_qs.only('id', 'challan_number').get()
+        else:
+            challan = base_qs.select_related('customer', 'warehouse', 'sales_order', 'created_by').prefetch_related('items__product', 'items__product__meta', 'items__batch').get()
     except DeliveryChallan.DoesNotExist:
         return Response({'error': 'Delivery Challan not found.'}, status=status.HTTP_404_NOT_FOUND)
 
     # If client passed rendered HTML of the exact template preview, generate pixel-perfect vector PDF
-    if request.method == 'POST' and isinstance(request.data, dict) and request.data.get('html'):
+    if is_html_post:
         try:
             from billing.html_pdf_service import get_or_render_html_pdf
             pdf_bytes = get_or_render_html_pdf(
@@ -1761,15 +1764,18 @@ def quotation_pdf_download(request, pk):
     from billing.models_sidecar import Quotation
 
     tenant = request.user.active_tenant
+    is_html_post = request.method == 'POST' and isinstance(request.data, dict) and bool(request.data.get('html'))
     try:
-        quotation = Quotation.objects.select_related('customer', 'created_by').prefetch_related('items__product', 'items__product__meta', 'items__batch').get(
-            Q(pk=pk) & (Q(created_by=tenant) | Q(created_by__parent=tenant))
-        )
+        base_qs = Quotation.objects.filter(Q(pk=pk) & (Q(created_by=tenant) | Q(created_by__parent=tenant)))
+        if is_html_post:
+            quotation = base_qs.only('id', 'quotation_number').get()
+        else:
+            quotation = base_qs.select_related('customer', 'created_by').prefetch_related('items__product', 'items__product__meta', 'items__batch').get()
     except Quotation.DoesNotExist:
         return Response({'error': 'Quotation not found.'}, status=status.HTTP_404_NOT_FOUND)
 
     # If client passed rendered HTML of the exact template preview, generate pixel-perfect vector PDF
-    if request.method == 'POST' and isinstance(request.data, dict) and request.data.get('html'):
+    if is_html_post:
         try:
             from billing.html_pdf_service import get_or_render_html_pdf
             pdf_bytes = get_or_render_html_pdf(
@@ -1830,15 +1836,18 @@ def sales_order_pdf_download(request, pk):
     from billing.models_sidecar import SalesOrder
 
     tenant = request.user.active_tenant
+    is_html_post = request.method == 'POST' and isinstance(request.data, dict) and bool(request.data.get('html'))
     try:
-        order = SalesOrder.objects.select_related('customer', 'created_by').prefetch_related('items__product', 'items__product__meta').get(
-            Q(pk=pk) & (Q(created_by=tenant) | Q(created_by__parent=tenant))
-        )
+        base_qs = SalesOrder.objects.filter(Q(pk=pk) & (Q(created_by=tenant) | Q(created_by__parent=tenant)))
+        if is_html_post:
+            order = base_qs.only('id', 'order_number').get()
+        else:
+            order = base_qs.select_related('customer', 'created_by').prefetch_related('items__product', 'items__product__meta').get()
     except SalesOrder.DoesNotExist:
         return Response({'error': 'Sales order not found.'}, status=status.HTTP_404_NOT_FOUND)
 
     # If client passed rendered HTML of the exact template preview, generate pixel-perfect vector PDF
-    if request.method == 'POST' and isinstance(request.data, dict) and request.data.get('html'):
+    if is_html_post:
         try:
             from billing.html_pdf_service import get_or_render_html_pdf
             pdf_bytes = get_or_render_html_pdf(

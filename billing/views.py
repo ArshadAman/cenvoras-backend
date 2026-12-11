@@ -466,8 +466,13 @@ def sales_invoice_pdf_download(request, pk):
     # If client passed rendered HTML of the exact template preview, generate pixel-perfect vector PDF
     if request.method == 'POST' and isinstance(request.data, dict) and request.data.get('html'):
         try:
-            from billing.html_pdf_service import render_html_to_vector_pdf
-            pdf_bytes = render_html_to_vector_pdf(request.data['html'])
+            from billing.html_pdf_service import get_or_render_html_pdf
+            pdf_bytes = get_or_render_html_pdf(
+                request.data['html'],
+                tenant=tenant,
+                document_type='invoice',
+                invoice_obj=invoice,
+            )
             filename = f"invoice-{invoice.invoice_number or invoice.id}.pdf"
             response = HttpResponse(pdf_bytes, content_type='application/pdf')
             response['Content-Disposition'] = f'attachment; filename="{filename}"'

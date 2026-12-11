@@ -1,4 +1,6 @@
+import hashlib
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -176,11 +178,22 @@ def _recv_ws_msg(sock, target_id=None, timeout=10):
             return msg
 
 
+_EXTERNAL_FONT_LINK_RE = re.compile(
+    r'<link[^>]+(?:fonts\.googleapis\.com|fonts\.gstatic\.com)[^>]*>\s*',
+    re.IGNORECASE,
+)
+
+
+def _strip_blocking_external_links(html_content: str) -> str:
+    return _EXTERNAL_FONT_LINK_RE.sub('', html_content or '')
+
+
 def render_via_cdp(html_content, host=CDP_HOST, port=CDP_PORT, timeout=12):
     """
     Render HTML to vector PDF using a persistent warm Chromium daemon over CDP.
-    Waits for layout and font settlement, completing in ~200-350ms with zero disk I/O.
+    Waits for layout and bounded font settlement, completing in ~150-350ms with zero disk I/O.
     """
+    html_content = _strip_blocking_external_links(html_content)
     target_id = None
     sock = None
     try:
@@ -230,7 +243,7 @@ def render_via_cdp(html_content, host=CDP_HOST, port=CDP_PORT, timeout=12):
         })
         _recv_ws_msg(sock, target_id=3, timeout=4)
 
-        # 5. Fast layout & font settlement promise (~30-50ms)
+        # 5. Bounded layout & font settlement promise (max 200ms font wait)
         _send_ws_frame(sock, {
             'id': 4,
             'method': 'Runtime.evaluate',
@@ -238,12 +251,13 @@ def render_via_cdp(html_content, host=CDP_HOST, port=CDP_PORT, timeout=12):
                 'expression': 'new Promise(resolve => {'
                               '  const settle = () => {'
                               '    const fontsP = (document.fonts && document.fonts.ready) ? document.fonts.ready : Promise.resolve();'
-                              '    fontsP.then(() => requestAnimationFrame(() => resolve(true))).catch(() => resolve(true));'
+                              '    const bounded = Promise.race([fontsP, new Promise(r => setTimeout(r, 200))]);'
+                              '    bounded.then(() => requestAnimationFrame(() => resolve(true))).catch(() => resolve(true));'
                               '  };'
-                              '  if (document.readyState === "complete") {'
+                              '  if (document.readyState === "complete" || document.readyState === "interactive") {'
                               '    settle();'
                               '  } else {'
-                              '    window.addEventListener("load", settle);'
+                              '    window.addEventListener("DOMContentLoaded", settle, { once: true });'
                               '  }'
                               '})',
                 'awaitPromise': True,
@@ -395,7 +409,7 @@ def render_via_cli_subprocess(html_content, timeout_seconds=15):
 def render_html_to_vector_pdf(html_content, timeout_seconds=15):
     """
     Render HTML content into an ultra-sharp, 100% pixel-perfect vector PDF.
-    - Guarantees warm Chromium CDP daemon is active (~250-350ms render time)
+    - Connects to dedicated Chromium CDP sidecar (CHROME_CDP_HOST) or local warm daemon
     - Automatically falls back to CLI Chromium process if CDP communication fails
     - Protected by Semaphore(4) against memory starvation under concurrent load
     """
@@ -403,8 +417,8 @@ def render_html_to_vector_pdf(html_content, timeout_seconds=15):
         raise RuntimeError("Local Chromium PDF rendering is disabled (ENABLE_WEB_CHROMIUM=false).")
 
     with _RENDER_SEMAPHORE:
-        # Ensure warm daemon is ready
-        daemon_ready = is_cdp_available() or ChromiumDaemonManager.ensure_daemon_running()
+        # Ensure warm daemon is ready (remote sidecar or local auto-spawn)
+        daemon_ready = is_cdp_available() or (CDP_HOST == '127.0.0.1' and ChromiumDaemonManager.ensure_daemon_running())
         if daemon_ready:
             try:
                 return render_via_cdp(html_content, timeout=timeout_seconds)
@@ -412,3 +426,22 @@ def render_html_to_vector_pdf(html_content, timeout_seconds=15):
                 logger.warning(f"CDP warm render failed ({e}), attempting CLI fallback...")
 
         return render_via_cli_subprocess(html_content, timeout_seconds=timeout_seconds)
+
+
+def get_or_render_html_pdf(html_content, tenant, document_type='invoice', invoice_obj=None, timeout_seconds=15):
+    """
+    Cache pixel-perfect HTML-to-PDF output in Redis by tenant, doc id, and HTML hash
+    so repeat downloads return in <10ms without invoking Chromium.
+    """
+    from cenvoras.cache_utils import CACHE_TTL_MEDIUM, cache_get_or_set, tenant_cache_key
+
+    cleaned_html = _strip_blocking_external_links(html_content)
+    html_digest = hashlib.sha256(cleaned_html.encode('utf-8')).hexdigest()[:20]
+    tenant_id = getattr(tenant, 'id', tenant)
+    doc_id = getattr(invoice_obj, 'id', 'doc') if invoice_obj is not None else 'doc'
+    key = tenant_cache_key('html_pdf', tenant_id, document_type, doc_id, html_digest)
+    return cache_get_or_set(
+        key,
+        CACHE_TTL_MEDIUM,
+        lambda: render_html_to_vector_pdf(cleaned_html, timeout_seconds=timeout_seconds),
+    )

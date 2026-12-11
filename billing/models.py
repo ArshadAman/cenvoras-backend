@@ -459,6 +459,9 @@ class SalesInvoice(models.Model):
         indexes = [
             models.Index(fields=['created_by', 'invoice_number']),
             models.Index(fields=['created_by', 'invoice_date']),
+            models.Index(fields=['created_by', '-invoice_number', '-created_at']),
+            models.Index(fields=['created_by', 'status', '-invoice_date']),
+            models.Index(fields=['created_by', 'customer']),
         ]
 
 
@@ -508,6 +511,9 @@ class SalesInvoiceItem(models.Model):
 
     class Meta:
         ordering = ['sort_order', 'id']
+        indexes = [
+            models.Index(fields=['sales_invoice', 'sort_order']),
+        ]
 
 # Import Sidecar Models to ensure they are registered
 from .models_sidecar import TransactionMeta, InvoiceSettings, TenantLearnedHsnGst, SalesOrder, SalesOrderItem, DeliveryChallan, DeliveryChallanItem, PurchaseIndent, PurchaseIndentItem

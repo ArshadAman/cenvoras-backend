@@ -1,5 +1,6 @@
 from django.http import JsonResponse
 
+from cenvoras.cache_utils import CACHE_TTL_MEDIUM, cache_get_or_set, tenant_cache_key
 from .services import (
     can_use_feature,
     get_effective_plan_code,
@@ -86,14 +87,20 @@ class SubscriptionAccessMiddleware:
 
         user = getattr(request, 'user', None)
         if not user or not user.is_authenticated:
-            try:
-                from rest_framework_simplejwt.authentication import JWTAuthentication
-                auth_result = JWTAuthentication().authenticate(request)
-                if auth_result:
-                    user = auth_result[0]
-                    request.user = user
-            except Exception:
-                pass
+            cached = getattr(request, '_cached_jwt_auth', None)
+            if cached is not None:
+                user = cached[0]
+                request.user = user
+            else:
+                try:
+                    from rest_framework_simplejwt.authentication import JWTAuthentication
+                    auth_result = JWTAuthentication().authenticate(request)
+                    if auth_result:
+                        user = auth_result[0]
+                        request.user = user
+                        request._cached_jwt_auth = auth_result
+                except Exception:
+                    pass
         if not user or not user.is_authenticated:
             return self.get_response(request)
 
@@ -103,8 +110,30 @@ class SubscriptionAccessMiddleware:
         if is_vip_user(user):
             return self.get_response(request)
 
+        tenant = getattr(user, 'active_tenant', user)
+        required_feature = self._required_feature_for_path(path)
+
+        def _build_gate_snapshot():
+            entitlements_val = get_tenant_entitlements(user)
+            perpetual_lic = getattr(tenant, 'perpetual_license', None)
+            amc_state_val = perpetual_lic.get_amc_state() if perpetual_lic is not None else None
+            plan_code_val = get_effective_plan_code(user)
+            feature_map = {
+                fc: can_use_feature(user, fc)
+                for _, fc in self.FEATURE_RULES
+            }
+            return {
+                'entitlements': entitlements_val,
+                'amc_state': amc_state_val,
+                'plan_code': plan_code_val,
+                'features': feature_map,
+            }
+
+        gate_key = tenant_cache_key('subscription', getattr(tenant, 'id', user.id), 'mw_gate')
+        snapshot = cache_get_or_set(gate_key, CACHE_TTL_MEDIUM, _build_gate_snapshot)
+
         # Strict ERP vs CRM surface entitlement gate (non-bypassable)
-        entitlements = get_tenant_entitlements(user)
+        entitlements = snapshot['entitlements']
         is_crm_route = any(self._path_matches_prefix(path, p) for p in self.CRM_PREFIXES)
         is_crm_public = any(self._path_matches_prefix(path, p) for p in self.CRM_PUBLIC_EXEMPT)
         if is_crm_route and not is_crm_public and not entitlements.get('has_crm'):
@@ -123,27 +152,24 @@ class SubscriptionAccessMiddleware:
             )
 
         # Task 5.1: Check Perpetual License & AMC enforcement
-        tenant = getattr(user, 'active_tenant', user)
-        perpetual_lic = getattr(tenant, 'perpetual_license', None)
+        amc_state = snapshot['amc_state']
         amc_warning_header = None
-        if perpetual_lic is not None:
-            amc_state = perpetual_lic.get_amc_state()
-            if amc_state == 'amc_locked':
-                is_write = request.method in ('POST', 'PUT', 'PATCH', 'DELETE')
-                is_exempt = (
-                    self._path_matches_prefix(path, '/api/subscription/')
-                    or self._path_matches_prefix(path, '/api/users/backup/')
+        if amc_state == 'amc_locked':
+            is_write = request.method in ('POST', 'PUT', 'PATCH', 'DELETE')
+            is_exempt = (
+                self._path_matches_prefix(path, '/api/subscription/')
+                or self._path_matches_prefix(path, '/api/users/backup/')
+            )
+            if is_write and not is_exempt:
+                return self._forbidden(
+                    code='amc_locked',
+                    message='AMC has expired beyond the 30-day grace period. Read-only & data backup access remain available; renew AMC to resume creating/editing records.',
+                    path=path,
                 )
-                if is_write and not is_exempt:
-                    return self._forbidden(
-                        code='amc_locked',
-                        message='AMC has expired beyond the 30-day grace period. Read-only & data backup access remain available; renew AMC to resume creating/editing records.',
-                        path=path,
-                    )
-            elif amc_state == 'grace_warning':
-                amc_warning_header = 'grace_warning'
+        elif amc_state == 'grace_warning':
+            amc_warning_header = 'grace_warning'
 
-        plan_code = get_effective_plan_code(user)
+        plan_code = snapshot['plan_code']
 
         # Free plan hard gate.
         if plan_code == 'free' and not self._free_route_allowed(path):
@@ -154,8 +180,7 @@ class SubscriptionAccessMiddleware:
             )
 
         # Feature gate for all paid tiers (and free where applicable).
-        required_feature = self._required_feature_for_path(path)
-        if required_feature and not can_use_feature(user, required_feature):
+        if required_feature and not snapshot['features'].get(required_feature, False):
             return self._forbidden(
                 code='feature_locked',
                 message=f'This route requires feature: {required_feature}.',

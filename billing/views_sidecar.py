@@ -99,11 +99,6 @@ def sales_order_detail(request, pk):
         return Response({"success": False, "message": "Order not found"}, status=404)
         
     if request.method == 'GET':
-        from billing.sync_service import DocumentSyncService
-        DocumentSyncService.reconcile_sales_order_dispatched_state(order, tenant)
-        if hasattr(order, '_prefetched_objects_cache'):
-            order._prefetched_objects_cache.clear()
-        order.refresh_from_db()
         serializer = SalesOrderSerializer(order)
         return Response(serializer.data)
         
@@ -523,13 +518,6 @@ def delivery_challan_list_create(request):
         search = request.GET.get('search', '').strip()
         status_filter = request.GET.get('status', '').strip()
         ordering = request.GET.get('ordering', '-challan_number').strip() or '-challan_number'
-
-        # Auto-heal any orphaned challans where invoice was deleted/SET_NULL
-        DeliveryChallan.objects.filter(
-            created_by=tenant,
-            converted_invoice__isnull=True,
-            is_billed=True
-        ).update(is_billed=False, status='open')
 
         challans = DeliveryChallan.objects.filter(created_by=tenant).select_related('customer', 'warehouse', 'sales_order', 'converted_invoice', 'created_by').prefetch_related('items__product', 'items__product__meta', 'items__batch')
         

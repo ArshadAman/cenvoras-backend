@@ -71,12 +71,17 @@ class ManagerPermissionMiddleware:
 
         # Attempt to authenticate only for routes governed by this middleware
         if not hasattr(request, 'user') or not request.user.is_authenticated:
-            try:
-                auth_result = self.jwt_auth.authenticate(request)
-                if auth_result:
-                    request.user = auth_result[0]
-            except Exception:
-                pass
+            cached = getattr(request, '_cached_jwt_auth', None)
+            if cached is not None:
+                request.user = cached[0]
+            else:
+                try:
+                    auth_result = self.jwt_auth.authenticate(request)
+                    if auth_result:
+                        request.user = auth_result[0]
+                        request._cached_jwt_auth = auth_result
+                except Exception:
+                    pass
 
         if hasattr(request, 'user') and request.user.is_authenticated and not (
             getattr(request.user, 'role', '') == 'admin' and getattr(request.user, 'parent_id', None) is None

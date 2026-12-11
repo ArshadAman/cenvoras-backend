@@ -8,7 +8,7 @@ class Migration(migrations.Migration):
 
     dependencies = [
         ('billing', '0073_alter_vendorlegalnotice_notice_number_and_more'),
-        ('inventory', '0033_warehouse_dl_expiry_date_warehouse_dl_number_20b_and_more'),
+        ('inventory', '0032_productmeta_created_by_alter_productmeta_barcode_and_more'),
         migrations.swappable_dependency(settings.AUTH_USER_MODEL),
     ]
 

@@ -478,57 +478,138 @@ class QuotationItem(models.Model):
 
 
 # =============================================================================
-# E-WAY BILL & E-INVOICE (Stubs — requires NIC API credentials for production)
+# E-WAY BILL & E-INVOICE (PeriOne Sandbox Demo Mode + Live Production)
 # =============================================================================
 
 class EWayBill(models.Model):
-    """Feature 74: E-Way Bill generation stub."""
-    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    invoice = models.OneToOneField(SalesInvoice, on_delete=models.CASCADE, related_name='eway_bill')
-    eway_bill_number = models.CharField(max_length=50, blank=True, help_text="Generated e-way bill number")
-    
-    vehicle_number = models.CharField(max_length=20, blank=True)
-    transporter_name = models.CharField(max_length=100, blank=True)
-    transporter_id = models.CharField(max_length=20, blank=True, help_text="GSTIN of transporter")
-    distance_km = models.PositiveIntegerField(default=0)
-    
-    generated_at = models.DateTimeField(null=True, blank=True)
-    valid_until = models.DateTimeField(null=True, blank=True)
-    
-    status = models.CharField(max_length=20, default='draft', choices=[
+    """E-Way Bill / e-Way Challan record supporting Invoices, Delivery Challans, and Stock Transfers."""
+
+    DOC_TYPE_CHOICES = [
+        ('INV', 'Tax Invoice'),
+        ('CHL', 'Delivery Challan'),
+        ('BIL', 'Bill of Supply'),
+        ('OTH', 'Others'),
+    ]
+    TRANS_MODE_CHOICES = [
+        ('1', 'Road'),
+        ('2', 'Rail'),
+        ('3', 'Air'),
+        ('4', 'Ship'),
+    ]
+    VEHICLE_TYPE_CHOICES = [
+        ('R', 'Regular'),
+        ('O', 'ODC'),
+    ]
+    STATUS_CHOICES = [
         ('draft', 'Draft'),
         ('generated', 'Generated'),
         ('cancelled', 'Cancelled'),
-    ])
-    
-    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+        ('expired', 'Expired'),
+        ('failed', 'Failed'),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    invoice = models.ForeignKey(
+        SalesInvoice, on_delete=models.CASCADE, related_name='eway_bills', null=True, blank=True
+    )
+    delivery_challan = models.ForeignKey(
+        'DeliveryChallan', on_delete=models.CASCADE, related_name='eway_bills', null=True, blank=True
+    )
+    stock_transfer = models.ForeignKey(
+        'inventory.StockTransfer', on_delete=models.CASCADE, related_name='eway_bills', null=True, blank=True
+    )
+
+    eway_bill_number = models.CharField(max_length=50, blank=True, db_index=True, help_text="Generated e-way bill number")
+    doc_type = models.CharField(max_length=10, choices=DOC_TYPE_CHOICES, default='INV')
+    supply_type = models.CharField(max_length=2, default='O', help_text='O=Outward, I=Inward')
+    sub_supply_type = models.CharField(max_length=4, default='1', help_text='1=Supply, 4=Job Work, 5=For Own Use, etc.')
+
+    vehicle_number = models.CharField(max_length=20, blank=True)
+    vehicle_type = models.CharField(max_length=2, choices=VEHICLE_TYPE_CHOICES, default='R')
+    trans_mode = models.CharField(max_length=2, choices=TRANS_MODE_CHOICES, default='1')
+    transporter_name = models.CharField(max_length=100, blank=True)
+    transporter_id = models.CharField(max_length=20, blank=True, help_text="GSTIN of transporter")
+    trans_doc_no = models.CharField(max_length=50, blank=True)
+    trans_doc_date = models.CharField(max_length=20, blank=True)
+    distance_km = models.PositiveIntegerField(default=0)
+
+    is_demo = models.BooleanField(default=True, db_index=True, help_text="True when created in Sandbox Demo Mode")
+    idempotency_key = models.CharField(max_length=160, blank=True, default='', db_index=True)
+    version = models.PositiveIntegerField(default=1, help_text="Optimistic locking version")
+
+    generated_at = models.DateTimeField(null=True, blank=True)
+    valid_until = models.DateTimeField(null=True, blank=True)
+    cancelled_at = models.DateTimeField(null=True, blank=True)
+    cancel_reason = models.CharField(max_length=255, blank=True, default='')
+
+    status = models.CharField(max_length=20, default='draft', choices=STATUS_CHOICES, db_index=True)
+    raw_response = models.JSONField(default=dict, blank=True)
+
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='eway_bills')
     created_at = models.DateTimeField(auto_now_add=True)
-    
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['created_by', 'is_demo', 'status']),
+            models.Index(fields=['created_by', 'idempotency_key']),
+        ]
+
+    @property
+    def source_document_number(self):
+        if self.invoice_id and self.invoice:
+            return self.invoice.invoice_number
+        if self.delivery_challan_id and self.delivery_challan:
+            return self.delivery_challan.challan_number
+        if self.stock_transfer_id and self.stock_transfer:
+            return str(self.stock_transfer.transfer_number or self.stock_transfer_id)[:24]
+        return 'DEMO-SAMPLE'
+
     def __str__(self):
-        return f"E-Way Bill: {self.eway_bill_number or 'Draft'} for {self.invoice.invoice_number}"
+        return f"E-Way Bill: {self.eway_bill_number or 'Draft'} ({self.doc_type}, demo={self.is_demo})"
 
 
 class EInvoice(models.Model):
-    """Feature 75: E-Invoice (IRN) generation stub."""
-    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    invoice = models.OneToOneField(SalesInvoice, on_delete=models.CASCADE, related_name='e_invoice')
-    
-    irn = models.CharField(max_length=100, blank=True, help_text="Invoice Reference Number from NIC")
-    ack_number = models.CharField(max_length=50, blank=True)
-    ack_date = models.DateTimeField(null=True, blank=True)
-    
-    signed_invoice = models.JSONField(default=dict, blank=True, help_text="Signed JSON from NIC")
-    qr_code_data = models.TextField(blank=True, help_text="QR code data string")
-    
-    status = models.CharField(max_length=20, default='pending', choices=[
+    """e-Invoice (IRN) record supporting Sandbox Demo Mode and Live Production."""
+
+    STATUS_CHOICES = [
         ('pending', 'Pending'),
         ('generated', 'Generated'),
         ('cancelled', 'Cancelled'),
-    ])
-    
-    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+        ('failed', 'Failed'),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    invoice = models.ForeignKey(SalesInvoice, on_delete=models.CASCADE, related_name='e_invoices')
+
+    irn = models.CharField(max_length=100, blank=True, db_index=True, help_text="Invoice Reference Number from NIC")
+    ack_number = models.CharField(max_length=50, blank=True)
+    ack_date = models.DateTimeField(null=True, blank=True)
+
+    signed_invoice = models.JSONField(default=dict, blank=True, help_text="Signed JSON from NIC")
+    qr_code_data = models.TextField(blank=True, help_text="QR code data string")
+
+    is_demo = models.BooleanField(default=True, db_index=True)
+    idempotency_key = models.CharField(max_length=160, blank=True, default='', db_index=True)
+    version = models.PositiveIntegerField(default=1)
+
+    cancelled_at = models.DateTimeField(null=True, blank=True)
+    cancel_reason = models.CharField(max_length=255, blank=True, default='')
+
+    status = models.CharField(max_length=20, default='pending', choices=STATUS_CHOICES, db_index=True)
+
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='e_invoices')
     created_at = models.DateTimeField(auto_now_add=True)
-    
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['created_by', 'is_demo', 'status']),
+            models.Index(fields=['created_by', 'idempotency_key']),
+        ]
+
     def __str__(self):
         return f"E-Invoice IRN: {self.irn or 'Pending'} for {self.invoice.invoice_number}"
 

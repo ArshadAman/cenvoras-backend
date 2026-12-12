@@ -1309,3 +1309,29 @@ def manufacturer_list(request):
 
 from .bulk_delete import bulk_delete_products, bulk_restore_products, restore_product
 
+
+@api_view(['POST'])
+@permission_classes([permissions.IsAuthenticated])
+def stock_transfer_eway_bill(request, pk):
+    """Generate E-Way Bill / e-Way Challan for a StockTransfer via PeriOneGateway."""
+    tenant = getattr(request.user, 'active_tenant', request.user)
+    from integration.perione.compliance_service import generate_eway_bill_for_document
+    from integration.perione.client import PeriOneAPIError
+    from integration.perione.views import _serialize_ewb
+
+    try:
+        ewb, created = generate_eway_bill_for_document(
+            tenant,
+            transfer_id=str(pk),
+            transport=request.data,
+            idempotency_key=request.headers.get('Idempotency-Key', ''),
+        )
+        return Response(
+            {**_serialize_ewb(ewb), 'idempotent_replay': not created},
+            status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+        )
+    except StockTransfer.DoesNotExist:
+        return Response({'error': 'Stock transfer not found.'}, status=404)
+    except PeriOneAPIError as exc:
+        return Response({'error': exc.message}, status=exc.status_code or 502)
+

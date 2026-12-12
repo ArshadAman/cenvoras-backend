@@ -87,3 +87,6 @@ class NotificationLog(models.Model):
 
     def __str__(self):
         return f"{self.channel} to {self.recipient} ({self.status})"
+
+
+from .perione.models import TenantPeriOneConfig, PeriOneUsageLog  # noqa: E402,F401

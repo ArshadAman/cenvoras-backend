@@ -927,87 +927,38 @@ def gstr3b_summary(request):
 @permission_classes([IsAuthenticated])
 def generate_einvoice(request):
     """
-    Generate E-Invoice IRN for a sales invoice.
+    Generate E-Invoice IRN for a sales invoice via PeriOneGateway (Sandbox Demo or Live).
     Body: { "invoice_id": "uuid" }
-    
-    NOTE: This is a stub. Production requires NIC API credentials.
-    It generates the IRN hash locally for development/testing.
     """
     invoice_id = request.data.get('invoice_id')
     if not invoice_id:
         return Response({'error': 'invoice_id is required'}, status=400)
 
     tenant = getattr(request.user, 'active_tenant', request.user)
+    from integration.perione.compliance_service import generate_einvoice_for_invoice
+    from integration.perione.client import PeriOneAPIError
+
     try:
-        invoice = SalesInvoice.objects.select_related('customer').prefetch_related('items__product').get(
-            pk=invoice_id, created_by=tenant
+        einv, created = generate_einvoice_for_invoice(
+            tenant, invoice_id, idempotency_key=request.headers.get('Idempotency-Key', '')
         )
+        return Response({
+            'id': str(einv.id),
+            'irn': einv.irn,
+            'ack_no': einv.ack_number,
+            'ack_date': einv.ack_date.strftime('%d/%m/%Y %H:%M:%S') if einv.ack_date else None,
+            'qr_code_data': einv.qr_code_data,
+            'signed_invoice': einv.signed_invoice,
+            'is_demo': einv.is_demo,
+            'version': einv.version,
+            'status': einv.status,
+            'idempotent_replay': not created,
+            'message': 'SANDBOX DEMO IRN generated (not valid for filing).' if einv.is_demo else 'IRN generated successfully.',
+        }, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
     except SalesInvoice.DoesNotExist:
         return Response({'error': 'Invoice not found'}, status=404)
-
-    gstin = tenant.gstin if hasattr(tenant, 'gstin') and tenant.gstin else 'UNREGISTERED'
-
-    # Build IRN payload (simplified NIC schema)
-    irn_payload = {
-        'Version': '1.1',
-        'TranDtls': {
-            'TaxSch': 'GST',
-            'SupTyp': 'B2B' if (invoice.customer and invoice.customer.gstin) else 'B2C',
-            'RegRev': 'N',
-        },
-        'DocDtls': {
-            'Typ': 'INV',
-            'No': invoice.invoice_number,
-            'Dt': invoice.invoice_date.strftime('%d/%m/%Y'),
-        },
-        'SellerDtls': {
-            'Gstin': gstin,
-            'LglNm': tenant.business_name or tenant.username,
-            'Addr1': tenant.business_address[:100] if hasattr(tenant, 'business_address') and tenant.business_address else 'N/A',
-            'Loc': tenant.state if hasattr(tenant, 'state') and tenant.state else '',
-            'Pin': 0,
-            'Stcd': tenant.state if hasattr(tenant, 'state') and tenant.state else '',
-        },
-        'BuyerDtls': {
-            'Gstin': invoice.customer.gstin if invoice.customer and invoice.customer.gstin else 'URP',
-            'LglNm': invoice.customer_name or 'Cash Customer',
-            'Pos': invoice.place_of_supply or '',
-            'Addr1': invoice.customer.address[:100] if invoice.customer and invoice.customer.address else 'N/A',
-            'Loc': '',
-            'Pin': 0,
-            'Stcd': invoice.place_of_supply or '',
-        },
-        'ItemList': [],
-        'ValDtls': {
-            'TotInvVal': float(invoice.total_amount),
-        }
-    }
-
-    for idx, item in enumerate(invoice.items.all(), 1):
-        irn_payload['ItemList'].append({
-            'SlNo': str(idx),
-            'PrdDesc': item.product.name,
-            'HsnCd': item.hsn_sac_code or item.product.hsn_sac_code or '',
-            'Qty': item.quantity,
-            'Unit': item.unit or item.product.unit or 'NOS',
-            'UnitPrice': float(item.price),
-            'TotAmt': float(item.amount),
-            'Discount': float(item.discount),
-            'TxblVal': float(item.amount - item.tax),
-            'GstRt': float(item.product.tax) if hasattr(item.product, 'tax') else 0,
-        })
-
-    # Generate stub IRN hash
-    irn_hash = hashlib.sha256(json.dumps(irn_payload, sort_keys=True).encode()).hexdigest()
-
-    return Response({
-        'irn': irn_hash,
-        'ack_no': f'ACK-{invoice.invoice_number}',
-        'ack_date': datetime.datetime.now().strftime('%d/%m/%Y %H:%M:%S'),
-        'signed_invoice': irn_payload,
-        'status': 'stub',
-        'message': 'IRN generated locally (stub). Connect NIC API for production.',
-    })
+    except PeriOneAPIError as exc:
+        return Response({'error': exc.message}, status=exc.status_code or 502)
 
 
 # ─── E-Way Bill Generation ───────────────────────────────────
@@ -1016,65 +967,49 @@ def generate_einvoice(request):
 @permission_classes([IsAuthenticated])
 def generate_eway_bill(request):
     """
-    Generate E-Way Bill for a sales invoice.
-    Body: {
-        "invoice_id": "uuid",
-        "transporter_id": "GSTIN of transporter (optional)",
-        "vehicle_no": "MH01AB1234",
-        "distance_km": 150
-    }
-    Updates the EWayBill model record.
+    Generate E-Way Bill / e-Way Challan via PeriOneGateway (Sandbox Demo or Live).
+    Body: { "invoice_id" | "challan_id" | "transfer_id": "uuid", "vehicle_no": "...", "distance_km": 150 }
     """
-    invoice_id = request.data.get('invoice_id')
-    if not invoice_id:
-        return Response({'error': 'invoice_id is required'}, status=400)
-
     tenant = getattr(request.user, 'active_tenant', request.user)
+    from integration.perione.compliance_service import generate_eway_bill_for_document
+    from integration.perione.client import PeriOneAPIError
+
+    invoice_id = request.data.get('invoice_id')
+    challan_id = request.data.get('challan_id') or request.data.get('delivery_challan_id')
+    transfer_id = request.data.get('transfer_id') or request.data.get('stock_transfer_id')
+    if not any((invoice_id, challan_id, transfer_id)):
+        return Response({'error': 'invoice_id, challan_id, or transfer_id is required'}, status=400)
+
     try:
-        invoice = SalesInvoice.objects.select_related('customer').get(
-            pk=invoice_id, created_by=tenant
+        ewb, created = generate_eway_bill_for_document(
+            tenant,
+            invoice_id=invoice_id,
+            challan_id=challan_id,
+            transfer_id=transfer_id,
+            transport=request.data,
+            idempotency_key=request.headers.get('Idempotency-Key', ''),
         )
+        return Response({
+            'id': str(ewb.id),
+            'eway_bill_number': ewb.eway_bill_number,
+            'doc_type': ewb.doc_type,
+            'source_document_number': ewb.source_document_number,
+            'vehicle_no': ewb.vehicle_number,
+            'distance_km': ewb.distance_km,
+            'generated_at': ewb.generated_at,
+            'valid_until': ewb.valid_until,
+            'is_demo': ewb.is_demo,
+            'version': ewb.version,
+            'status': ewb.status,
+            'idempotent_replay': not created,
+            'message': 'SANDBOX DEMO E-Way Bill generated (not valid for transit).' if ewb.is_demo else 'E-Way Bill generated successfully.',
+        }, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
     except SalesInvoice.DoesNotExist:
         return Response({'error': 'Invoice not found'}, status=404)
-
-    if invoice.total_amount < 50000:
-        return Response({
-            'warning': 'E-Way Bill is only required for goods valued at ₹50,000 or above.',
-            'total_amount': float(invoice.total_amount),
-        }, status=400)
-
-    vehicle_no = request.data.get('vehicle_no', '')
-    transporter_id = request.data.get('transporter_id', '')
-    distance_km = request.data.get('distance_km', 0)
-
-    # Generate stub E-Way Bill number
-    eway_number = f'EWB{invoice.invoice_number}{datetime.datetime.now().strftime("%Y%m%d%H%M")}'
-
-    # Create or update EWayBill record
-    eway_bill, created = EWayBill.objects.update_or_create(
-        invoice=invoice,
-        defaults={
-            'eway_bill_number': eway_number,
-            'vehicle_number': vehicle_no,
-            'transporter_id': transporter_id,
-            'distance_km': distance_km,
-            'generated_at': datetime.datetime.now(),
-            'valid_until': datetime.datetime.now() + datetime.timedelta(days=1),
-            'status': 'generated',
-            'created_by': tenant,
-        }
-    )
-
-    return Response({
-        'eway_bill_number': eway_number,
-        'invoice_number': invoice.invoice_number,
-        'vehicle_no': vehicle_no,
-        'distance_km': distance_km,
-        'generated_at': eway_bill.generated_at,
-        'valid_until': eway_bill.valid_until,
-        'status': 'generated',
-        'message': 'E-Way Bill generated locally (stub). Connect NIC API for production.',
-    }, status=status.HTTP_201_CREATED if created else 200)
+    except ValueError as exc:
+        return Response({'error': str(exc)}, status=400)
+    except PeriOneAPIError as exc:
+        return Response({'error': exc.message}, status=exc.status_code or 502)
 
 
 

@@ -1,4 +1,4 @@
-from django.urls import path
+from django.urls import include, path
 from .views import (
     PublicProductListView, PublicOrderCreateView,
     SendInvoiceNotificationView, SendCustomEmailView, SendPaymentRemindersView,
@@ -31,4 +31,7 @@ urlpatterns = [
     # API Keys
     path('api-keys/', ApiKeyListCreateView.as_view(), name='api-key-list'),
     path('api-keys/<uuid:pk>/', ApiKeyDeleteView.as_view(), name='api-key-delete'),
+
+    # PeriOne Compliance (e-Way Bill, e-Way Challan, e-Invoice & Sandbox Demo Mode)
+    path('compliance/', include('integration.perione.urls')),
 ]

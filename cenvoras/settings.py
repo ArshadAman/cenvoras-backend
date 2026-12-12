@@ -418,5 +418,30 @@ GOOGLE_CLIENT_ID = os.environ.get('GOOGLE_CLIENT_ID', '').strip('"').strip("'")
 # Export is OFF by default until the offline-tool schema is verified; users then report advances via the
 # GSTN offline tool AT/ATADJ sheets (CSV export provided).
 GSTR1_ADVANCE_ADJ_JSON_KEY = os.environ.get('GSTR1_ADVANCE_ADJ_JSON_KEY', 'txpd')
+
+# PeriOne GST / e-Way Bill / e-Invoice Integration Settings (secrets via env only)
+PERIONE_SANDBOX_BASE_URL = os.environ.get('PERIONE_SANDBOX_BASE_URL', 'https://staging.perione.in')
+PERIONE_LIVE_BASE_URL = os.environ.get('PERIONE_LIVE_BASE_URL', 'https://api.perione.in')
+PERIONE_REQUEST_TIMEOUT = int(os.environ.get('PERIONE_REQUEST_TIMEOUT', 15))
+PERIONE_TOKEN_CACHE_TTL = int(os.environ.get('PERIONE_TOKEN_CACHE_TTL', 3300))
+
+PERIONE_DEFAULT_MODE = os.environ.get('PERIONE_DEFAULT_MODE', 'sandbox')  # 'sandbox' | 'live'
+PERIONE_SANDBOX_EMAIL = os.environ.get('PERIONE_SANDBOX_EMAIL', '')
+PERIONE_EWAY_SANDBOX_CLIENT_ID = os.environ.get('PERIONE_EWAY_SANDBOX_CLIENT_ID', '')
+PERIONE_EWAY_SANDBOX_CLIENT_SECRET = os.environ.get('PERIONE_EWAY_SANDBOX_CLIENT_SECRET', '')
+PERIONE_EINV_SANDBOX_CLIENT_ID = os.environ.get('PERIONE_EINV_SANDBOX_CLIENT_ID', '')
+PERIONE_EINV_SANDBOX_CLIENT_SECRET = os.environ.get('PERIONE_EINV_SANDBOX_CLIENT_SECRET', '')
+PERIONE_SANDBOX_USERNAME = os.environ.get('PERIONE_SANDBOX_USERNAME', '')
+PERIONE_SANDBOX_PASSWORD = os.environ.get('PERIONE_SANDBOX_PASSWORD', '')
+PERIONE_SANDBOX_GSTIN = os.environ.get('PERIONE_SANDBOX_GSTIN', '29AARFB4347G000')
+PERIONE_SANDBOX_IP_ADDRESS = os.environ.get('PERIONE_SANDBOX_IP_ADDRESS', '0.0.0.0')
+
+# Optional Live Master Keys (Enterprise tenants may override via TenantPeriOneConfig BYOK)
+PERIONE_LIVE_EMAIL = os.environ.get('PERIONE_LIVE_EMAIL', '')
+PERIONE_EWAY_LIVE_CLIENT_ID = os.environ.get('PERIONE_EWAY_LIVE_CLIENT_ID', '')
+PERIONE_EWAY_LIVE_CLIENT_SECRET = os.environ.get('PERIONE_EWAY_LIVE_CLIENT_SECRET', '')
+PERIONE_EINV_LIVE_CLIENT_ID = os.environ.get('PERIONE_EINV_LIVE_CLIENT_ID', '')
+PERIONE_EINV_LIVE_CLIENT_SECRET = os.environ.get('PERIONE_EINV_LIVE_CLIENT_SECRET', '')
+
 GSTR1_ADVANCES_JSON_ENABLED = os.environ.get('GSTR1_ADVANCES_JSON_ENABLED', 'False').lower() in ('1', 'true', 'yes', 'on')
 GSTR1_NIL_JSON_ENABLED = os.environ.get('GSTR1_NIL_JSON_ENABLED', 'False').lower() in ('1', 'true', 'yes', 'on')

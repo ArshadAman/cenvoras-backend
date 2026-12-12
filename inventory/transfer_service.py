@@ -22,8 +22,8 @@ from django.db.models import F, Sum
 CENT = Decimal('0.01')
 EWAY_WARNING_THRESHOLD = Decimal('50000.00')
 EWAY_WARNING = (
-    "This transfer is worth more than ₹50,000 and may require an e-way bill (thresholds vary by state); "
-    "Cenvora does not generate e-way bills."
+    "This transfer is worth more than ₹50,000 and may require an e-way bill (thresholds vary by state). "
+    "Use 'Generate e-Way Bill' to create it (Sandbox Demo Mode available for preview & training)."
 )
 INTER_GSTIN_NOT_SUPPORTED = (
     "These locations are on different GSTINs. A transfer between GSTINs is a taxable supply and "

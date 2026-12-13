@@ -25,7 +25,7 @@ def register_billing_tools(mcp: FastMCP) -> None:
             tool_name="cenvora_search_invoices",
             required_scope="billing:read",
             method="GET",
-            path="/api/billing/invoices/",
+            path="/api/billing/sales-invoices/",
             params={"search": query, "status": status, "date_from": date_from, "date_to": date_to, "page_size": limit},
         )
 
@@ -39,7 +39,7 @@ def register_billing_tools(mcp: FastMCP) -> None:
             tool_name="cenvora_get_invoice",
             required_scope="billing:read",
             method="GET",
-            path=f"/api/billing/invoices/{invoice_id}/",
+            path=f"/api/billing/sales-invoices/{invoice_id}/",
         )
 
     @mcp.tool(
@@ -72,7 +72,7 @@ def register_billing_tools(mcp: FastMCP) -> None:
             tool_name="cenvora_create_gst_invoice",
             required_scope="billing:write",
             method="POST",
-            path="/api/billing/invoices/",
+            path="/api/billing/sales-invoices/",
             payload={k: v for k, v in payload.items() if v is not None},
             idempotency_key=idempotency_key,
         )
@@ -87,7 +87,7 @@ def register_billing_tools(mcp: FastMCP) -> None:
             tool_name="cenvora_finalize_invoice",
             required_scope="billing:write",
             method="PATCH",
-            path=f"/api/billing/invoices/{invoice_id}/",
+            path=f"/api/billing/sales-invoices/{invoice_id}/edit/",
             payload={"status": "final"},
             idempotency_key=idempotency_key,
         )
@@ -153,6 +153,6 @@ def register_billing_tools(mcp: FastMCP) -> None:
             tool_name="cenvora_get_gst_summary",
             required_scope="billing:read",
             method="GET",
-            path="/api/reports/gst-summary/",
+            path="/api/analytics/gst-summary/",
             params={"month": month, "year": year},
         )

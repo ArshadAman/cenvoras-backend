@@ -1,7 +1,11 @@
 import base64
 import hashlib
 import hmac
+import ipaddress
+import json
 import secrets
+import socket
+import urllib.request
 from datetime import timedelta
 from urllib.parse import urlencode, urlparse
 
@@ -45,11 +49,66 @@ def _public_base_url(request) -> str:
     return f"{scheme}://{request.get_host()}"
 
 
+def _frontend_base_url() -> str:
+    return getattr(settings, 'CENVORA_FRONTEND_URL', 'https://cenvora.co.in').rstrip('/')
+
+
 def _canonical_resource(request) -> str:
     configured = getattr(settings, 'MCP_RESOURCE_URI', '').rstrip('/')
     if configured:
         return configured
     return f"{_public_base_url(request)}/mcp"
+
+
+def _is_safe_cimd_url(url: str) -> bool:
+    """Allow HTTPS client metadata URLs pointing to public hosts only (SSRF guard)."""
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme != 'https' or not parsed.hostname:
+            return False
+        infos = socket.getaddrinfo(parsed.hostname, 443, type=socket.SOCK_STREAM)
+        for info in infos:
+            ip = ipaddress.ip_address(info[4][0])
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def _resolve_oauth_client(client_id: str) -> OAuthClient | None:
+    """Lookup registered OAuthClient, or fetch & cache a Client ID Metadata Document (CIMD)."""
+    existing = OAuthClient.objects.filter(client_id=client_id).first()
+    if existing:
+        return existing
+    if not (client_id.startswith('https://') and _is_safe_cimd_url(client_id)):
+        return None
+    try:
+        req = urllib.request.Request(client_id, headers={'Accept': 'application/json'})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            if resp.status != 200:
+                return None
+            meta = json.loads(resp.read().decode('utf-8'))
+    except Exception:
+        return None
+
+    redirect_uris = meta.get('redirect_uris') or []
+    if not isinstance(redirect_uris, list) or not redirect_uris:
+        return None
+    client_name = str(meta.get('client_name') or urlparse(client_id).hostname or 'MCP Client')[:150]
+    auth_method = str(meta.get('token_endpoint_auth_method') or 'none')
+
+    client, _ = OAuthClient.objects.update_or_create(
+        client_id=client_id,
+        defaults={
+            'client_name': client_name,
+            'redirect_uris': [str(u) for u in redirect_uris],
+            'is_public': auth_method == 'none',
+            'token_endpoint_auth_method': auth_method,
+            'is_cimd': True,
+        },
+    )
+    return client
 
 
 def _is_valid_redirect_uri(uri: str) -> bool:
@@ -113,7 +172,7 @@ class AuthorizationServerMetadataView(APIView):
         base = _public_base_url(request)
         return Response({
             'issuer': base,
-            'authorization_endpoint': f"{base}/oauth/authorize",
+            'authorization_endpoint': f"{_frontend_base_url()}/oauth/authorize",
             'token_endpoint': f"{base}/oauth/token",
             'registration_endpoint': f"{base}/oauth/register",
             'revocation_endpoint': f"{base}/oauth/revoke",
@@ -207,7 +266,7 @@ class OAuthAuthorizeView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        client = OAuthClient.objects.filter(client_id=client_id).first()
+        client = _resolve_oauth_client(client_id)
         if not client:
             return Response(
                 {'error': 'invalid_client', 'error_description': 'Unknown client_id.'},
@@ -266,7 +325,7 @@ class OAuthAuthorizeView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        client = OAuthClient.objects.filter(client_id=client_id).first()
+        client = _resolve_oauth_client(client_id)
         if not client or redirect_uri not in (client.redirect_uris or []):
             return Response(
                 {'error': 'invalid_client', 'error_description': 'Invalid client_id or redirect_uri.'},
@@ -307,7 +366,7 @@ class OAuthTokenView(APIView):
     authentication_classes = []
 
     def _authenticate_client(self, request, client_id: str, client_secret: str) -> OAuthClient | None:
-        client = OAuthClient.objects.filter(client_id=client_id).first()
+        client = _resolve_oauth_client(client_id)
         if not client:
             return None
         if not client.is_public:

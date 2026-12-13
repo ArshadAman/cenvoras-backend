@@ -78,6 +78,7 @@ INSTALLED_APPS = [
     'analytics',
     'ai_assistant',
     'integration',
+    'oauth_mcp',
     'reports',
     'audit_log',
     'references',
@@ -256,6 +257,7 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 # REST Framework configuration (basic, can be extended)
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': (
+        'oauth_mcp.authentication.ScopedTokenAuthentication',
         'cenvoras.auth.CachedJWTAuthentication',
     ),
     'DEFAULT_FILTER_BACKENDS': [

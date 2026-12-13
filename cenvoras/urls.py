@@ -7,6 +7,7 @@ from django.views.generic import RedirectView
 from rest_framework import permissions
 from drf_yasg.views import get_schema_view
 from drf_yasg import openapi
+from oauth_mcp.views import OpenAPIActionsSubsetView
 
 schema_view = get_schema_view(
    openapi.Info(
@@ -36,7 +37,10 @@ urlpatterns = [
     path('api/ledger/', include('ledger.urls')),
     path('api/inventory/', include('inventory.urls')),
     path('api/analytics/', include('analytics.urls')),
+    path('api/integration/ai-openapi.json', OpenAPIActionsSubsetView.as_view(), name='ai-openapi-subset'),
     path('api/integration/', include('integration.urls')),
+    path('api/oauth/', include('oauth_mcp.urls')),
+    path('', include('oauth_mcp.root_urls')),
     path('api/reports/', include('reports.urls')),
     path('api/audit/', include('audit_log.urls')),
     path('api/ai/', include('ai_assistant.urls')),

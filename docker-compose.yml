@@ -216,6 +216,37 @@ services:
       timeout: 5s
       retries: 10
 
+  mcp:
+    build: ./mcp_server
+    environment:
+      - CENVORA_API_BASE=http://web:8000
+      - CENVORA_PUBLIC_URL=https://api.cenvora.co.in
+      - MCP_RESOURCE_URI=https://api.cenvora.co.in/mcp
+      - MCP_PROTECTED_RESOURCE_METADATA_URL=https://api.cenvora.co.in/.well-known/oauth-protected-resource
+      - MCP_REDIS_URL=redis://redis:6379/2
+      - MCP_HOST=0.0.0.0
+      - MCP_PORT=8010
+      - MCP_RATE_LIMIT_PER_MINUTE=60
+    restart: unless-stopped
+    mem_limit: 192m
+    cpus: "0.25"
+    depends_on:
+      web:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8010/health', timeout=2)\""]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
   nginx:
     image: nginx:latest
     ports:
@@ -230,6 +261,8 @@ services:
       - ./media:/app/media:ro
     depends_on:
       web:
+        condition: service_healthy
+      mcp:
         condition: service_healthy
     restart: unless-stopped
     mem_limit: 80m

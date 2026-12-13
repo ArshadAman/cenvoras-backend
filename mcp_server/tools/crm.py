@@ -18,7 +18,7 @@ def register_crm_tools(mcp: FastMCP) -> None:
             tool_name="cenvora_search_leads",
             required_scope="crm:read",
             method="GET",
-            path="/api/crm/leads/",
+            path="/api/lead-ops/leads/",
             params={"search": query, "stage": stage, "page_size": limit},
         )
 
@@ -32,7 +32,7 @@ def register_crm_tools(mcp: FastMCP) -> None:
             tool_name="cenvora_get_lead",
             required_scope="crm:read",
             method="GET",
-            path=f"/api/crm/leads/{lead_id}/",
+            path=f"/api/lead-ops/leads/{lead_id}/",
         )
 
     @mcp.tool(
@@ -61,7 +61,7 @@ def register_crm_tools(mcp: FastMCP) -> None:
             tool_name="cenvora_create_lead",
             required_scope="crm:write",
             method="POST",
-            path="/api/crm/leads/",
+            path="/api/lead-ops/leads/",
             payload=payload,
             idempotency_key=idempotency_key,
         )
@@ -79,7 +79,7 @@ def register_crm_tools(mcp: FastMCP) -> None:
             tool_name="cenvora_update_lead_stage",
             required_scope="crm:write",
             method="PATCH",
-            path=f"/api/crm/leads/{lead_id}/",
+            path=f"/api/lead-ops/leads/{lead_id}/",
             payload=payload,
         )
 

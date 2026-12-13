@@ -27,7 +27,7 @@ def register_analytics_tools(mcp: FastMCP) -> None:
             tool_name="cenvora_get_receivables_aging",
             required_scope="analytics:read",
             method="GET",
-            path="/api/analytics/receivables-aging/",
+            path="/api/billing/reports/overdue-bills/",
         )
 
     @mcp.tool(
@@ -40,7 +40,7 @@ def register_analytics_tools(mcp: FastMCP) -> None:
             tool_name="cenvora_get_item_profitability",
             required_scope="analytics:read",
             method="GET",
-            path="/api/analytics/item-profitability/",
+            path="/api/billing/reports/item-pl/",
             params={"date_from": date_from, "date_to": date_to},
         )
 
@@ -54,11 +54,24 @@ def register_analytics_tools(mcp: FastMCP) -> None:
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
     ) -> Any:
-        """Generate metadata or export payload for a report (sales, gst, trial_balance, stock)."""
+        """Generate metadata or export payload for a report (sales, gst, trial_balance, stock, profit_loss, expiry, stock_ledger)."""
+        route_map = {
+            "sales": "/api/analytics/sales-summary/",
+            "gst": "/api/analytics/gst-summary/",
+            "trial_balance": "/api/ledger/trial-balance/",
+            "stock": "/api/reports/stock-valuation/",
+            "stock_valuation": "/api/reports/stock-valuation/",
+            "stock_ledger": "/api/reports/stock-ledger/",
+            "profit_loss": "/api/reports/profit-loss/",
+            "expiry": "/api/reports/expiry/",
+            "overdue": "/api/billing/reports/overdue-bills/",
+            "item_pl": "/api/billing/reports/item-pl/",
+        }
+        path = route_map.get(report_type.lower().strip(), f"/api/reports/{report_type}/")
         return await cenvora_request(
             tool_name="cenvora_export_report_link",
             required_scope="reports:read",
             method="GET",
-            path=f"/api/reports/{report_type}/",
+            path=path,
             params={"format": fmt, "date_from": date_from, "date_to": date_to},
         )

@@ -32,7 +32,7 @@ def register_ledger_tools(mcp: FastMCP) -> None:
             tool_name="cenvora_get_party_ledger",
             required_scope="ledger:read",
             method="GET",
-            path="/api/ledger/entries/",
+            path="/api/ledger/general-ledger-entries/",
             params={"account": account_id, "date_from": date_from, "date_to": date_to},
         )
 
@@ -46,8 +46,8 @@ def register_ledger_tools(mcp: FastMCP) -> None:
             tool_name="cenvora_list_unreconciled_bank_txns",
             required_scope="ledger:read",
             method="GET",
-            path="/api/ledger/bank-transactions/",
-            params={"reconciled": "false", "page_size": limit},
+            path="/api/ledger/bank-deposit/summary/",
+            params={"page_size": limit},
         )
 
     @mcp.tool(
@@ -69,7 +69,7 @@ def register_ledger_tools(mcp: FastMCP) -> None:
             tool_name="cenvora_create_journal_draft",
             required_scope="ledger:write",
             method="POST",
-            path="/api/ledger/journals/",
+            path="/api/ledger/create-journal-entry/",
             payload={k: v for k, v in payload.items() if v is not None},
             idempotency_key=idempotency_key,
         )

@@ -57,6 +57,9 @@ def register_analytics_tools(mcp: FastMCP) -> None:
         """Generate metadata or export payload for a report (sales, gst, trial_balance, stock, profit_loss, expiry, stock_ledger)."""
         route_map = {
             "sales": "/api/analytics/sales-summary/",
+            "sales_report": "/api/analytics/sales-summary/",
+            "sales-report": "/api/analytics/sales-summary/",
+            "sales_summary": "/api/analytics/sales-summary/",
             "gst": "/api/analytics/gst-summary/",
             "trial_balance": "/api/ledger/trial-balance/",
             "stock": "/api/reports/stock-valuation/",
@@ -68,10 +71,14 @@ def register_analytics_tools(mcp: FastMCP) -> None:
             "item_pl": "/api/billing/reports/item-pl/",
         }
         path = route_map.get(report_type.lower().strip(), f"/api/reports/{report_type}/")
+        # Use 'export' instead of 'format' so DRF doesn't return 404 on content negotiation
+        params = {"date_from": date_from, "date_to": date_to}
+        if fmt and fmt.lower() != "json":
+            params["export"] = fmt
         return await cenvora_request(
             tool_name="cenvora_export_report_link",
             required_scope="reports:read",
             method="GET",
             path=path,
-            params={"format": fmt, "date_from": date_from, "date_to": date_to},
+            params=params,
         )

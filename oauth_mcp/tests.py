@@ -41,6 +41,7 @@ class OAuthMCPFlowTests(TestCase):
         self.assertEqual(r2.status_code, 200)
         self.assertEqual(r2.data['code_challenge_methods_supported'], ['S256'])
         self.assertTrue(r2.data['client_id_metadata_document_supported'])
+        self.assertEqual(r2.data['authorization_endpoint'], 'https://cenvora.co.in/oauth/authorize')
 
     def test_dcr_validates_redirect_uris(self):
         bad = self.client.post(reverse('oauth-register'), {

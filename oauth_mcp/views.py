@@ -123,6 +123,34 @@ def _is_valid_redirect_uri(uri: str) -> bool:
     return False
 
 
+def _redirect_uri_matches(redirect_uri: str, registered_uris: list[str]) -> bool:
+    """
+    Exact match for normal HTTPS redirect URIs.
+    Per RFC 8252 Section 7.3, loopback HTTP URIs (127.0.0.1, ::1, localhost)
+    match on scheme + hostname + path regardless of ephemeral port.
+    """
+    if redirect_uri in (registered_uris or []):
+        return True
+    try:
+        req = urlparse(redirect_uri)
+    except Exception:
+        return False
+    if req.scheme != 'http' or req.hostname not in ('localhost', '127.0.0.1', '::1'):
+        return False
+    for reg_uri in registered_uris or []:
+        try:
+            reg = urlparse(reg_uri)
+        except Exception:
+            continue
+        if (
+            reg.scheme == 'http'
+            and reg.hostname == req.hostname
+            and reg.path == req.path
+        ):
+            return True
+    return False
+
+
 def _verify_pkce_s256(code_verifier: str, expected_challenge: str) -> bool:
     if not code_verifier or not expected_challenge:
         return False
@@ -289,7 +317,7 @@ class OAuthAuthorizeView(APIView):
                 {'error': 'invalid_client', 'error_description': 'Unknown client_id.'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        if redirect_uri not in (client.redirect_uris or []):
+        if not _redirect_uri_matches(redirect_uri, client.redirect_uris or []):
             return Response(
                 {'error': 'invalid_redirect_uri', 'error_description': 'redirect_uri does not match registered URIs.'},
                 status=status.HTTP_400_BAD_REQUEST,
@@ -343,7 +371,7 @@ class OAuthAuthorizeView(APIView):
             )
 
         client = _resolve_oauth_client(client_id)
-        if not client or redirect_uri not in (client.redirect_uris or []):
+        if not client or not _redirect_uri_matches(redirect_uri, client.redirect_uris or []):
             return Response(
                 {'error': 'invalid_client', 'error_description': 'Invalid client_id or redirect_uri.'},
                 status=status.HTTP_400_BAD_REQUEST,

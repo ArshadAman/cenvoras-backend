@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 import json
 from starlette.applications import Starlette
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -7,26 +8,44 @@ from starlette.routing import Mount, Route
 import uvicorn
 from fastmcp import FastMCP
 
-from client import cenvora_request, current_bearer_token, current_token_info, introspect_token
+from client import (
+    cenvora_request,
+    current_bearer_token,
+    current_token_info,
+    introspect_token,
+    start_client_resources,
+    stop_client_resources,
+)
 from config import MCP_HOST, MCP_PORT, PROTECTED_RESOURCE_METADATA_URL
 from tools.analytics import register_analytics_tools
 from tools.billing import register_billing_tools
+from tools.compliance import register_compliance_tools
 from tools.crm import register_crm_tools
 from tools.hr import register_hr_tools
 from tools.inventory import register_inventory_tools
 from tools.ledger import register_ledger_tools
+from tools.parties import register_party_tools
+from tools.sales_pipeline import register_sales_pipeline_tools
+from tools.workflows import register_workflow_tools
 
 mcp = FastMCP(
     name="Cenvora ERP",
     instructions=(
         "You are connected to Cenvora, an Indian SME ERP and GST accounting platform. "
-        "Use the cenvora_* tools to manage billing, CRM, inventory, ledger, analytics, and HR. "
-        "For invoice creation, default to mode='draft' unless the user explicitly asks for a final bill, "
-        "in which case pass mode='final'. Never invent customer IDs, product IDs, or tax figures."
+        "Prefer the high-level owner workflow tools first (cenvora_daily_owner_brief, cenvora_quick_bill, "
+        "cenvora_collect_payment, cenvora_purchase_entry) so users can speak in names/phones rather than UUIDs. "
+        "For invoice creation, default to mode='draft' unless the user explicitly asks for a final bill "
+        "(mode='final'). For external customer messages and statutory govt filings (WhatsApp/Email, "
+        "e-Invoice IRN, e-Way Bill), ALWAYS call with confirm=false first, show the preview to the user, "
+        "and only re-call with confirm=true and the returned confirmation_token after explicit approval."
     ),
 )
 
-# Register curated domain tool suites (30 tools)
+# Register owner-centric workflows + full ERP parity & sales pipeline tools
+register_workflow_tools(mcp)
+register_party_tools(mcp)
+register_sales_pipeline_tools(mcp)
+register_compliance_tools(mcp)
 register_billing_tools(mcp)
 register_crm_tools(mcp)
 register_inventory_tools(mcp)
@@ -146,12 +165,23 @@ async def health_check(_request: Request) -> JSONResponse:
 
 mcp_http_app = mcp.http_app(path="/", stateless_http=True)
 
+
+@asynccontextmanager
+async def combined_lifespan(starlette_app: Starlette):
+    await start_client_resources()
+    async with mcp_http_app.lifespan(starlette_app):
+        try:
+            yield
+        finally:
+            await stop_client_resources()
+
+
 app = Starlette(
     routes=[
         Route("/health", health_check, methods=["GET"]),
         Mount("/mcp", app=mcp_http_app),
     ],
-    lifespan=mcp_http_app.lifespan,
+    lifespan=combined_lifespan,
 )
 app.add_middleware(MCPBearerAuthMiddleware)
 

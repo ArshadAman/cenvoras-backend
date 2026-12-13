@@ -97,3 +97,43 @@ def register_inventory_tools(mcp: FastMCP) -> None:
             payload={"product": product_id, "quantity": quantity_delta, "reason": reason},
             idempotency_key=idempotency_key,
         )
+
+    @mcp.tool(
+        name="cenvora_list_warehouses",
+        annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    )
+    async def cenvora_list_warehouses() -> Any:
+        """List all warehouses / godowns / stock points."""
+        return await cenvora_request(
+            tool_name="cenvora_list_warehouses",
+            required_scope="inventory:read",
+            method="GET",
+            path="/api/inventory/stock-points/",
+        )
+
+    @mcp.tool(
+        name="cenvora_get_expiry_summary",
+        annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    )
+    async def cenvora_get_expiry_summary(days: int = 30) -> Any:
+        """List inventory batches expiring within the next N days (default 30)."""
+        return await cenvora_request(
+            tool_name="cenvora_get_expiry_summary",
+            required_scope="inventory:read",
+            method="GET",
+            path="/api/inventory/reports/expiry-summary/",
+            params={"days": days},
+        )
+
+    @mcp.tool(
+        name="cenvora_lookup_barcode",
+        annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    )
+    async def cenvora_lookup_barcode(barcode: str) -> Any:
+        """Look up a product by barcode."""
+        return await cenvora_request(
+            tool_name="cenvora_lookup_barcode",
+            required_scope="inventory:read",
+            method="GET",
+            path=f"/api/integration/barcode/{barcode}/",
+        )

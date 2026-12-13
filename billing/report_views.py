@@ -194,14 +194,16 @@ def item_wise_pl_report(request):
 
         items = queryset.select_related('product', 'batch')
         for item in items:
+            if not item.product:
+                continue
             pid = str(item.product.id)
             product_data[pid]['product_name'] = item.product.name
             product_data[pid]['unit'] = item.unit or item.product.unit
-            product_data[pid]['qty_sold'] += item.quantity
+            qty = Decimal(str(item.quantity or 0))
+            product_data[pid]['qty_sold'] += float(qty)
             
             # Revenue = (quantity * price - discount), before tax
-            qty = Decimal(str(item.quantity))
-            sale_price = Decimal(str(item.price))
+            sale_price = Decimal(str(item.price or 0))
             discount = Decimal(str(item.discount or 0))
             base_amount = qty * sale_price
             discount_amount = (base_amount * discount) / Decimal('100')
@@ -216,7 +218,7 @@ def item_wise_pl_report(request):
             else:
                 # Fallback to sale_price if no cost data
                 cost_per_unit = float(item.product.sale_price or 0)
-            product_data[pid]['cost'] += cost_per_unit * item.quantity
+            product_data[pid]['cost'] += cost_per_unit * float(qty)
 
         results = []
         for pid, d in product_data.items():

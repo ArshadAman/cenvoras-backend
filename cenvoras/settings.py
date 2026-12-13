@@ -39,6 +39,7 @@ DEFAULT_ALLOWED_HOSTS = [
     '.cenvora.app',
     'localhost',
     '127.0.0.1',
+    'web',
     '10.0.2.2',
     'testserver',
 ]

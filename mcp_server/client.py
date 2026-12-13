@@ -9,11 +9,18 @@ from fastmcp.exceptions import ToolError
 
 from config import (
     CENVORA_API_BASE,
+    CENVORA_PUBLIC_URL,
     CHARACTER_LIMIT,
     RATE_LIMIT_PER_MINUTE,
     REDIS_URL,
     REQUEST_TIMEOUT_SECONDS,
 )
+from urllib.parse import urlparse
+
+_INTERNAL_HEADERS = {
+    "X-Forwarded-Proto": "https",
+    "Host": urlparse(CENVORA_PUBLIC_URL).netloc or "api.cenvora.co.in",
+}
 
 # Per-request auth context populated by HTTP middleware (stateless across instances)
 current_bearer_token: ContextVar[str] = ContextVar("current_bearer_token", default="")
@@ -91,7 +98,7 @@ async def introspect_token(bearer_token: str) -> Optional[dict[str, Any]]:
         try:
             resp = await client.get(
                 f"{CENVORA_API_BASE}/api/oauth/introspect/",
-                headers={"Authorization": f"Bearer {bearer_token}"},
+                headers={**_INTERNAL_HEADERS, "Authorization": f"Bearer {bearer_token}"},
             )
             if resp.status_code != 200:
                 return None
@@ -115,7 +122,7 @@ async def _record_audit(
         async with httpx.AsyncClient(timeout=5.0) as client:
             await client.post(
                 f"{CENVORA_API_BASE}/api/oauth/audit/",
-                headers={"Authorization": f"Bearer {bearer}"},
+                headers={**_INTERNAL_HEADERS, "Authorization": f"Bearer {bearer}"},
                 json={
                     "client_name": info.get("client_name", ""),
                     "tool_name": tool_name,
@@ -181,7 +188,7 @@ async def cenvora_request(
         raise
 
     bearer = current_bearer_token.get()
-    headers = {"Authorization": f"Bearer {bearer}", "X-Cenvora-Source": "mcp"}
+    headers = {**_INTERNAL_HEADERS, "Authorization": f"Bearer {bearer}", "X-Cenvora-Source": "mcp"}
     if idempotency_key:
         headers["Idempotency-Key"] = idempotency_key
 

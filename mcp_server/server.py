@@ -111,7 +111,7 @@ class MCPBearerAuthMiddleware(BaseHTTPMiddleware):
     """Validates Bearer tokens via Django /api/oauth/introspect/ and returns RFC 9728 401 challenge."""
 
     async def dispatch(self, request: Request, call_next):
-        if request.url.path in ("/health", "/health/"):
+        if request.url.path in ("/health", "/health/") or request.method == "OPTIONS":
             return await call_next(request)
 
         auth_header = request.headers.get("authorization", "")

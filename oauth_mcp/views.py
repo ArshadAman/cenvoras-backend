@@ -11,7 +11,7 @@ from urllib.parse import urlencode, urlparse
 
 from django.conf import settings
 from django.db import transaction
-from django.http import JsonResponse
+from django.http import HttpResponseRedirect, JsonResponse
 from django.utils import timezone
 from rest_framework import permissions, status
 from rest_framework.response import Response
@@ -172,7 +172,7 @@ class AuthorizationServerMetadataView(APIView):
         base = _public_base_url(request)
         return Response({
             'issuer': base,
-            'authorization_endpoint': f"{_frontend_base_url()}/oauth/authorize",
+            'authorization_endpoint': f"{base}/oauth/authorize",
             'token_endpoint': f"{base}/oauth/token",
             'registration_endpoint': f"{base}/oauth/register",
             'revocation_endpoint': f"{base}/oauth/revoke",
@@ -242,6 +242,23 @@ class DynamicClientRegistrationView(APIView):
 # =============================================================================
 # OAuth 2.1 Authorization, Token & Revocation
 # =============================================================================
+
+class OAuthAuthorizeRedirectView(APIView):
+    """
+    Same-origin browser entry point for OAuth 2.1 authorization_endpoint.
+    Redirects the user's browser straight to the Cenvora React consent screen
+    while keeping `authorization_endpoint` same-origin with `issuer`.
+    """
+    permission_classes = [permissions.AllowAny]
+    authentication_classes = []
+
+    def get(self, request):
+        query = request.META.get('QUERY_STRING', '')
+        target = f"{_frontend_base_url()}/oauth/authorize"
+        if query:
+            target = f"{target}?{query}"
+        return HttpResponseRedirect(target)
+
 
 class OAuthAuthorizeView(APIView):
     """

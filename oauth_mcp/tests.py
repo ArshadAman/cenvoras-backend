@@ -41,7 +41,12 @@ class OAuthMCPFlowTests(TestCase):
         self.assertEqual(r2.status_code, 200)
         self.assertEqual(r2.data['code_challenge_methods_supported'], ['S256'])
         self.assertTrue(r2.data['client_id_metadata_document_supported'])
-        self.assertEqual(r2.data['authorization_endpoint'], 'https://cenvora.co.in/oauth/authorize')
+        self.assertTrue(r2.data['authorization_endpoint'].endswith('/oauth/authorize'))
+
+        # Browser entry point redirects same-origin -> frontend consent screen
+        redir = self.client.get(reverse('oauth-authorize-redirect') + '?state=abc&code_challenge=xyz')
+        self.assertEqual(redir.status_code, 302)
+        self.assertEqual(redir['Location'], 'https://cenvora.co.in/oauth/authorize?state=abc&code_challenge=xyz')
 
     def test_dcr_validates_redirect_uris(self):
         bad = self.client.post(reverse('oauth-register'), {
@@ -69,7 +74,7 @@ class OAuthMCPFlowTests(TestCase):
         resource = 'http://testserver/mcp'
 
         self.client.force_authenticate(user=self.user)
-        auth_resp = self.client.post(reverse('oauth-authorize'), {
+        auth_resp = self.client.post(reverse('api-oauth-authorize'), {
             'client_id': client_id,
             'redirect_uri': 'https://chatgpt.com/connector/oauth/callback',
             'code_challenge': challenge,

@@ -28,5 +28,8 @@ from .models_engagement import (  # noqa: F401
 from .models_integrations import (  # noqa: F401
     MetaAdConnection,
     MetaAdInsightDaily,
+    MetaConversionEvent,
+    MetaCustomAudience,
+    MetaLeadFormMapping,
     MetaLeadWebhookEvent,
 )

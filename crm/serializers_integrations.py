@@ -1,6 +1,12 @@
 from rest_framework import serializers
 
-from crm.models import MetaAdConnection, MetaLeadWebhookEvent
+from crm.models import (
+    MetaAdConnection,
+    MetaConversionEvent,
+    MetaCustomAudience,
+    MetaLeadFormMapping,
+    MetaLeadWebhookEvent,
+)
 
 
 class MetaAdConnectionSerializer(serializers.ModelSerializer):
@@ -102,5 +108,74 @@ class MetaLeadWebhookEventSerializer(serializers.ModelSerializer):
             'created_contact',
             'created_deal',
             'processed_at',
+            'created_at',
+        ]
+
+
+class MetaLeadFormMappingSerializer(serializers.ModelSerializer):
+    target_campaign_name = serializers.CharField(source='target_campaign.name', read_only=True, default='')
+    target_pipeline_name = serializers.CharField(source='target_pipeline.name', read_only=True, default='')
+    assign_to_group_name = serializers.CharField(source='assign_to_group.name', read_only=True, default='')
+
+    class Meta:
+        model = MetaLeadFormMapping
+        fields = [
+            'id',
+            'connection',
+            'meta_form_id',
+            'meta_form_name',
+            'meta_form_status',
+            'target_type',
+            'target_campaign',
+            'target_campaign_name',
+            'target_pipeline',
+            'target_pipeline_name',
+            'assign_to_group',
+            'assign_to_group_name',
+            'is_active',
+            'leads_captured',
+            'updated_at',
+        ]
+        read_only_fields = ['id', 'connection', 'leads_captured', 'updated_at']
+
+
+class MetaConversionEventSerializer(serializers.ModelSerializer):
+    deal_title = serializers.CharField(source='deal.title', read_only=True, default='')
+
+    class Meta:
+        model = MetaConversionEvent
+        fields = [
+            'id',
+            'connection',
+            'deal',
+            'deal_title',
+            'stage_name',
+            'meta_event_name',
+            'event_id',
+            'value',
+            'currency',
+            'status',
+            'attempts',
+            'response_trace_id',
+            'error_message',
+            'sent_at',
+            'created_at',
+        ]
+
+
+class MetaCustomAudienceSerializer(serializers.ModelSerializer):
+    page_name = serializers.CharField(source='connection.page_name', read_only=True, default='')
+
+    class Meta:
+        model = MetaCustomAudience
+        fields = [
+            'id',
+            'connection',
+            'page_name',
+            'stage_key',
+            'audience_name',
+            'meta_audience_id',
+            'member_count_est',
+            'last_synced_at',
             'created_at',
         ]

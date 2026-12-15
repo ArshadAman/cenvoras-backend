@@ -17,12 +17,31 @@ from crm.meta_client import (
     _check_circuit_breaker,
     _record_failure,
     _record_success,
+    hash_meta_email,
+    hash_meta_phone,
     verify_webhook_signature,
 )
 from crm.meta_crypto import decrypt_meta_token, encrypt_meta_token
-from crm.models import ActivityLog, MetaAdConnection, MetaLeadWebhookEvent
+from crm.models import (
+    ActivityLog,
+    Contact,
+    Deal,
+    MetaAdConnection,
+    MetaAdInsightDaily,
+    MetaConversionEvent,
+    MetaCustomAudience,
+    MetaLeadFormMapping,
+    MetaLeadWebhookEvent,
+    Pipeline,
+    PipelineStage,
+)
 from crm.serializers_integrations import MetaAdConnectionSerializer
-from crm.tasks_meta import _parse_lead_fields, process_meta_leadgen_event
+from crm.tasks_meta import (
+    _parse_lead_fields,
+    backfill_meta_form_leads_task,
+    process_meta_leadgen_event,
+    sync_deal_stage_to_meta_task,
+)
 from hr.models import Department
 from lead_ops.models import EmployeeGroup, Lead, LeadCampaign
 
@@ -215,3 +234,117 @@ class MetaWebhookAndOAuthTests(TestCase):
         self.assertEqual(res2['status'], 'processed')
         self.assertEqual(Lead.objects.filter(campaign=self.campaign).count(), 1)
         self.assertEqual(ActivityLog.objects.filter(tenant=self.tenant).count(), 2)
+
+    def test_pii_hashing_normalization(self):
+        self.assertEqual(hash_meta_email('  Arshad@Example.COM '), hash_meta_email('arshad@example.com'))
+        self.assertEqual(hash_meta_phone('9876543210'), hash_meta_phone('+91 98765-43210'))
+
+    @patch('crm.tasks_meta.fetch_leadgen_data')
+    def test_form_level_routing_override(self, mock_fetch):
+        alt_campaign = LeadCampaign.objects.create(
+            tenant=self.tenant,
+            name='VIP Form Campaign',
+            group=self.group,
+        )
+        MetaLeadFormMapping.objects.create(
+            tenant=self.tenant,
+            connection=self.conn,
+            meta_form_id='frm_vip',
+            meta_form_name='VIP Inquiry',
+            target_type='lead_campaign',
+            target_campaign=alt_campaign,
+        )
+        mock_fetch.return_value = {
+            'id': 'lg_vip_1',
+            'form_id': 'frm_vip',
+            'campaign_name': 'VIP Ads',
+            'field_data': [
+                {'name': 'full_name', 'values': ['VIP Buyer']},
+                {'name': 'phone_number', 'values': ['+91 9111122222']},
+            ],
+        }
+        evt = MetaLeadWebhookEvent.objects.create(
+            page_id='page_111',
+            leadgen_id='lg_vip_1',
+            form_id='frm_vip',
+        )
+        res = process_meta_leadgen_event(str(evt.id))
+        self.assertEqual(res['status'], 'processed')
+        self.assertEqual(Lead.objects.filter(campaign=alt_campaign).count(), 1)
+        self.assertEqual(Lead.objects.filter(campaign=self.campaign).count(), 0)
+        mapping = MetaLeadFormMapping.objects.get(connection=self.conn, meta_form_id='frm_vip')
+        self.assertEqual(mapping.leads_captured, 1)
+
+    @patch('crm.tasks_meta.update_custom_audience_users')
+    @patch('crm.tasks_meta.create_custom_audience')
+    @patch('crm.tasks_meta.send_capi_events')
+    def test_sync_deal_stage_fires_capi_and_moves_audience(self, mock_capi, mock_create_aud, mock_update_aud):
+        self.conn.dataset_pixel_id = '999888777'
+        self.conn.ad_account_id = 'act_123456'
+        self.conn.encrypted_user_token = encrypt_meta_token('user_tok_xyz')
+        self.conn.save()
+
+        mock_capi.return_value = {'fbtrace_id': 'trace_abc'}
+        mock_create_aud.side_effect = [{'id': 'aud_old'}, {'id': 'aud_new'}]
+
+        pipeline = Pipeline.objects.create(tenant=self.tenant, name='Sales')
+        stage_won = PipelineStage.objects.create(
+            pipeline=pipeline, name='Closed Won', order=1, is_won=True
+        )
+        contact = Contact.objects.create(
+            tenant=self.tenant,
+            first_name='Riya',
+            email='riya@example.com',
+            phone='9876543210',
+        )
+        deal = Deal.objects.create(
+            tenant=self.tenant,
+            pipeline=pipeline,
+            stage=stage_won,
+            primary_contact=contact,
+            title='Big Agency Retainer',
+            value=50000,
+        )
+        res = sync_deal_stage_to_meta_task(str(deal.id), 'Proposal', 'Closed Won')
+        self.assertEqual(res['capi_sent'], 1)
+        self.assertEqual(res['audiences_updated'], 1)
+        self.assertEqual(MetaConversionEvent.objects.filter(deal=deal, status='sent', meta_event_name='Purchase').count(), 1)
+        self.assertEqual(MetaCustomAudience.objects.filter(connection=self.conn).count(), 2)
+        self.assertEqual(mock_update_aud.call_count, 2)
+
+    @patch('crm.tasks_meta.process_meta_leadgen_event.delay')
+    @patch('crm.tasks_meta.fetch_form_leads')
+    @patch('crm.tasks_meta.fetch_page_lead_forms')
+    def test_backfill_deduplicates_existing_leadgen_id(self, mock_forms, mock_leads, mock_delay):
+        MetaLeadWebhookEvent.objects.create(page_id='page_111', leadgen_id='old_1')
+        mock_forms.return_value = [{'id': 'frm_a', 'name': 'Form A'}]
+        mock_leads.return_value = {
+            'data': [{'id': 'old_1'}, {'id': 'new_2'}],
+            'paging': {},
+        }
+        res = backfill_meta_form_leads_task(str(self.conn.id), days=30)
+        self.assertEqual(res['enqueued'], 1)
+        mock_delay.assert_called_once()
+
+    def test_insights_campaigns_endpoint(self):
+        from django.utils import timezone
+
+        self.client.force_authenticate(self.tenant)
+        MetaAdInsightDaily.objects.create(
+            tenant=self.tenant,
+            connection=self.conn,
+            date=timezone.now().date(),
+            meta_campaign_id='cmp_1',
+            meta_campaign_name='Search Scale',
+            spend=1000,
+            impressions=5000,
+            clicks=250,
+            leads_count=10,
+        )
+        with patch('crm.permissions.get_tenant_entitlements', return_value={'has_crm': True}):
+            resp = self.client.get('/api/crm/integrations/meta/insights/campaigns/?days=30')
+        self.assertEqual(resp.status_code, 200)
+        camps = resp.json()['campaigns']
+        self.assertEqual(len(camps), 1)
+        self.assertEqual(camps[0]['cost_per_lead'], 100.0)
+        self.assertEqual(camps[0]['ctr'], 5.0)

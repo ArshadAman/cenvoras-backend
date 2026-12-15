@@ -211,3 +211,151 @@ class MetaAdInsightDaily(models.Model):
 
     def __str__(self):
         return f"MetaAdInsightDaily({self.meta_campaign_name or self.meta_campaign_id} @ {self.date})"
+
+
+class MetaLeadFormMapping(models.Model):
+    """Maps an individual Meta Instant Lead Form to its own CRM campaign, pipeline, or group."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='crm_meta_form_mappings',
+    )
+    connection = models.ForeignKey(
+        MetaAdConnection,
+        on_delete=models.CASCADE,
+        related_name='form_mappings',
+    )
+    meta_form_id = models.CharField(max_length=64)
+    meta_form_name = models.CharField(max_length=255, blank=True, default='')
+    meta_form_status = models.CharField(max_length=32, blank=True, default='ACTIVE')
+    target_type = models.CharField(
+        max_length=20,
+        choices=MetaAdConnection.TARGET_CHOICES,
+        default='lead_campaign',
+    )
+    target_campaign = models.ForeignKey(
+        'lead_ops.LeadCampaign',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='meta_form_mappings',
+    )
+    target_pipeline = models.ForeignKey(
+        'crm.Pipeline',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='meta_form_mappings',
+    )
+    assign_to_group = models.ForeignKey(
+        'lead_ops.EmployeeGroup',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='meta_form_mappings',
+    )
+    is_active = models.BooleanField(default=True)
+    leads_captured = models.PositiveIntegerField(default=0)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['meta_form_name', 'meta_form_id']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['connection', 'meta_form_id'],
+                name='uniq_meta_form_mapping',
+            ),
+        ]
+
+    def __str__(self):
+        return f"MetaLeadFormMapping({self.meta_form_name or self.meta_form_id})"
+
+
+class MetaConversionEvent(models.Model):
+    """Durable outbox and delivery audit log for Meta Conversions API (CAPI) events."""
+
+    STATUS_CHOICES = [
+        ('pending', 'Pending'),
+        ('sent', 'Sent'),
+        ('failed', 'Failed'),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='crm_meta_conversion_events',
+    )
+    connection = models.ForeignKey(
+        MetaAdConnection,
+        on_delete=models.CASCADE,
+        related_name='conversion_events',
+    )
+    deal = models.ForeignKey(
+        'crm.Deal',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='meta_conversion_events',
+    )
+    stage_name = models.CharField(max_length=100)
+    meta_event_name = models.CharField(max_length=64)
+    event_id = models.CharField(max_length=128, unique=True)
+    value = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    currency = models.CharField(max_length=8, default='INR')
+    status = models.CharField(max_length=15, choices=STATUS_CHOICES, default='pending')
+    attempts = models.PositiveSmallIntegerField(default=0)
+    response_trace_id = models.CharField(max_length=128, blank=True, default='')
+    error_message = models.TextField(blank=True, default='')
+    sent_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(
+                fields=['status', 'created_at'],
+                condition=Q(status__in=['pending', 'failed']),
+                name='idx_meta_capi_retry',
+            ),
+        ]
+
+    def __str__(self):
+        return f"MetaConversionEvent({self.meta_event_name}:{self.stage_name}, {self.status})"
+
+
+class MetaCustomAudience(models.Model):
+    """Stage-synced Meta Custom Audience used for real-time retargeting & exclusion."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='crm_meta_custom_audiences',
+    )
+    connection = models.ForeignKey(
+        MetaAdConnection,
+        on_delete=models.CASCADE,
+        related_name='custom_audiences',
+    )
+    stage_key = models.CharField(max_length=64)
+    audience_name = models.CharField(max_length=255)
+    meta_audience_id = models.CharField(max_length=64)
+    member_count_est = models.PositiveIntegerField(default=0)
+    last_synced_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['audience_name']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['connection', 'stage_key'],
+                name='uniq_meta_audience_conn_stage',
+            ),
+        ]
+
+    def __str__(self):
+        return f"MetaCustomAudience({self.audience_name}, {self.meta_audience_id})"
+

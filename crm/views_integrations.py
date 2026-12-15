@@ -25,6 +25,7 @@ from crm.meta_client import (
     exchange_long_lived_token,
     fetch_ad_accounts,
     fetch_me,
+    fetch_page_lead_forms,
     fetch_pages,
     get_meta_config,
     subscribe_page_leadgen,
@@ -32,14 +33,31 @@ from crm.meta_client import (
     verify_webhook_signature,
 )
 from crm.meta_crypto import decrypt_meta_token, encrypt_meta_token
-from crm.models import Deal, MetaAdConnection, MetaAdInsightDaily, MetaLeadWebhookEvent, Pipeline
+from crm.models import (
+    Deal,
+    MetaAdConnection,
+    MetaAdInsightDaily,
+    MetaConversionEvent,
+    MetaCustomAudience,
+    MetaLeadFormMapping,
+    MetaLeadWebhookEvent,
+    Pipeline,
+)
 from crm.permissions import IsCRMManagerOrAdmin, IsCRMTenantMember
 from crm.serializers_integrations import (
     MetaAdConnectionSerializer,
     MetaConnectAssetSerializer,
+    MetaConversionEventSerializer,
+    MetaCustomAudienceSerializer,
+    MetaLeadFormMappingSerializer,
     MetaLeadWebhookEventSerializer,
 )
-from crm.tasks_meta import process_meta_leadgen_event, sync_meta_insights_daily
+from crm.tasks_meta import (
+    backfill_meta_form_leads_task,
+    process_meta_leadgen_event,
+    sync_deal_stage_to_meta_task,
+    sync_meta_insights_daily,
+)
 from lead_ops.models import EmployeeGroup, LeadCampaign
 from lead_ops.permissions import get_active_tenant
 
@@ -317,6 +335,99 @@ class MetaAdConnectionViewSet(viewsets.ModelViewSet):
         sync_meta_insights_daily.delay(str(conn.id), days_back=30)
         return Response({'status': 'queued'})
 
+    @action(detail=True, methods=['get', 'put'], url_path='forms')
+    def forms(self, request, pk=None):
+        conn = self.get_object()
+        tenant = get_active_tenant(request.user)
+        if request.method == 'GET':
+            live_forms = []
+            warning = ''
+            if conn.encrypted_page_token and conn.status == 'active':
+                try:
+                    page_token = decrypt_meta_token(conn.encrypted_page_token)
+                    live_forms = fetch_page_lead_forms(conn.page_id, page_token)
+                except (MetaAPIError, MetaCircuitOpenError, ValueError) as exc:
+                    warning = str(exc)
+            existing = {
+                m.meta_form_id: m
+                for m in MetaLeadFormMapping.objects.filter(connection=conn).select_related(
+                    'target_campaign', 'target_pipeline', 'assign_to_group'
+                )
+            }
+            for lf in live_forms:
+                fid = str(lf.get('id') or '')
+                if not fid:
+                    continue
+                if fid not in existing:
+                    m = MetaLeadFormMapping.objects.create(
+                        tenant=tenant,
+                        connection=conn,
+                        meta_form_id=fid,
+                        meta_form_name=str(lf.get('name') or '')[:255],
+                        meta_form_status=str(lf.get('status') or 'ACTIVE')[:32],
+                        target_type=conn.target_type,
+                        target_campaign=conn.target_campaign,
+                        target_pipeline=conn.target_pipeline,
+                        assign_to_group=conn.assign_to_group,
+                    )
+                    existing[fid] = m
+            data = MetaLeadFormMappingSerializer(existing.values(), many=True).data
+            return Response({'forms': data, 'warning': warning})
+
+        # PUT: upsert form-level routing rules
+        mappings = request.data.get('mappings') or []
+        if not isinstance(mappings, list):
+            return Response({'detail': 'mappings must be a list.'}, status=status.HTTP_400_BAD_REQUEST)
+        updated = []
+        for item in mappings:
+            fid = str(item.get('meta_form_id') or '').strip()
+            if not fid:
+                continue
+            campaign = (
+                LeadCampaign.objects.filter(id=item['target_campaign'], tenant=tenant).first()
+                if item.get('target_campaign')
+                else None
+            )
+            pipeline = (
+                Pipeline.objects.filter(id=item['target_pipeline'], tenant=tenant).first()
+                if item.get('target_pipeline')
+                else None
+            )
+            group = (
+                EmployeeGroup.objects.filter(id=item['assign_to_group'], tenant=tenant).first()
+                if item.get('assign_to_group')
+                else None
+            )
+            obj, _ = MetaLeadFormMapping.objects.update_or_create(
+                connection=conn,
+                meta_form_id=fid,
+                defaults={
+                    'tenant': tenant,
+                    'meta_form_name': str(item.get('meta_form_name') or '')[:255],
+                    'target_type': item.get('target_type') or 'lead_campaign',
+                    'target_campaign': campaign,
+                    'target_pipeline': pipeline,
+                    'assign_to_group': group,
+                    'is_active': bool(item.get('is_active', True)),
+                },
+            )
+            updated.append(obj)
+        return Response({'forms': MetaLeadFormMappingSerializer(updated, many=True).data})
+
+    @action(detail=True, methods=['post'], url_path='backfill')
+    def backfill(self, request, pk=None):
+        conn = self.get_object()
+        days = int(request.data.get('days') or 30)
+        days = 90 if days >= 90 else 30
+        lock_key = f'crm:meta:backfill:{conn.id}'
+        if not cache.add(lock_key, 1, timeout=300):
+            return Response(
+                {'detail': 'A backfill job is already running for this Page. Please wait a few minutes.'},
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
+        backfill_meta_form_leads_task.delay(str(conn.id), days=days)
+        return Response({'status': 'queued', 'days': days})
+
 
 class MetaWebhookAPIView(APIView):
     """Public Meta webhook receiver: GET hub.challenge verification, POST HMAC-verified fast ACK."""
@@ -442,3 +553,83 @@ class MetaInsightsSummaryAPIView(APIView):
             'won_revenue': round(won_rev, 2),
             'roas': roas,
         })
+
+
+class MetaInsightsCampaignsAPIView(APIView):
+    """Per-campaign Meta Ads spend, impressions, clicks, leads, and CPL breakdown."""
+
+    permission_classes = [IsCRMTenantMember]
+
+    def get(self, request):
+        tenant = get_active_tenant(request.user)
+        days = max(1, min(int(request.query_params.get('days') or 30), 365))
+        since = timezone.now().date() - timedelta(days=days)
+
+        rows = (
+            MetaAdInsightDaily.objects.filter(tenant=tenant, date__gte=since)
+            .values('meta_campaign_id', 'meta_campaign_name', 'currency')
+            .annotate(
+                spend=Sum('spend'),
+                impressions=Sum('impressions'),
+                clicks=Sum('clicks'),
+                leads_count=Sum('leads_count'),
+            )
+            .order_by('-spend')
+        )
+        result = []
+        for r in rows:
+            spend = float(r['spend'] or 0)
+            leads = int(r['leads_count'] or 0)
+            impr = int(r['impressions'] or 0)
+            clicks = int(r['clicks'] or 0)
+            result.append({
+                'meta_campaign_id': r['meta_campaign_id'],
+                'meta_campaign_name': r['meta_campaign_name'] or r['meta_campaign_id'],
+                'currency': r['currency'] or 'INR',
+                'spend': round(spend, 2),
+                'impressions': impr,
+                'clicks': clicks,
+                'ctr': round((clicks / impr) * 100, 2) if impr > 0 else 0.0,
+                'leads_count': leads,
+                'cost_per_lead': round(spend / leads, 2) if leads > 0 else 0.0,
+            })
+        return Response({'days': days, 'campaigns': result})
+
+
+class MetaConversionEventViewSet(viewsets.ReadOnlyModelViewSet):
+    """Read-only CAPI stage conversion log with manual retry action."""
+
+    serializer_class = MetaConversionEventSerializer
+    permission_classes = [IsCRMManagerOrAdmin]
+
+    def get_queryset(self):
+        tenant = get_active_tenant(self.request.user)
+        qs = MetaConversionEvent.objects.filter(tenant=tenant).select_related('deal', 'connection')
+        st = self.request.query_params.get('status')
+        if st:
+            qs = qs.filter(status=st)
+        return qs[:100]
+
+    @action(detail=True, methods=['post'], url_path='retry')
+    def retry(self, request, pk=None):
+        evt = self.get_object()
+        if evt.status == 'sent':
+            return Response({'detail': 'Event already sent.'}, status=status.HTTP_400_BAD_REQUEST)
+        if not evt.deal_id:
+            return Response({'detail': 'Linked deal no longer exists.'}, status=status.HTTP_400_BAD_REQUEST)
+        evt.status = 'pending'
+        evt.error_message = ''
+        evt.save(update_fields=['status', 'error_message'])
+        sync_deal_stage_to_meta_task.delay(str(evt.deal_id), '', evt.stage_name)
+        return Response({'status': 'queued', 'event_id': str(evt.id)})
+
+
+class MetaCustomAudienceViewSet(viewsets.ReadOnlyModelViewSet):
+    """Lists stage-synced Meta Custom Audiences per connected Ad Account."""
+
+    serializer_class = MetaCustomAudienceSerializer
+    permission_classes = [IsCRMTenantMember]
+
+    def get_queryset(self):
+        tenant = get_active_tenant(self.request.user)
+        return MetaCustomAudience.objects.filter(tenant=tenant).select_related('connection')

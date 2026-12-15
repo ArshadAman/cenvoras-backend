@@ -167,6 +167,12 @@ class Warehouse(models.Model):
     archive_reason = models.TextField(blank=True, default='')
     gstin = models.CharField(max_length=15, blank=True, default='',
                              help_text="GSTIN this location is registered under; blank = the company GSTIN.")
+    dl_number_20b = models.CharField(max_length=64, blank=True, default='',
+                                     help_text="Drug License Form 20B (Wholesale/Retail) for this location")
+    dl_number_21b = models.CharField(max_length=64, blank=True, default='',
+                                     help_text="Drug License Form 21B (Wholesale/Retail) for this location")
+    dl_expiry_date = models.DateField(null=True, blank=True,
+                                      help_text="Drug License expiry date for this location")
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
     created_at = models.DateTimeField(auto_now_add=True)
 

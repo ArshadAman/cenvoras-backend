@@ -1,0 +1,213 @@
+import uuid
+
+from django.conf import settings
+from django.db import models
+from django.db.models import Q
+
+
+class MetaAdConnection(models.Model):
+    """Stores a tenant's connected Meta Page and optional Ad Account for Lead Ads & Insights."""
+
+    TARGET_CHOICES = [
+        ('lead_campaign', 'Lead Campaign'),
+        ('deal_pipeline', 'Deal Pipeline'),
+    ]
+    STATUS_CHOICES = [
+        ('active', 'Active'),
+        ('token_expired', 'Token Expired'),
+        ('disconnected', 'Disconnected'),
+        ('error', 'Error'),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='crm_meta_connections',
+        db_index=True,
+    )
+    connected_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='created_meta_connections',
+    )
+    meta_user_id = models.CharField(max_length=64, blank=True, default='')
+    meta_user_name = models.CharField(max_length=150, blank=True, default='')
+    meta_user_email = models.EmailField(blank=True, default='')
+    page_id = models.CharField(max_length=64)
+    page_name = models.CharField(max_length=200, blank=True, default='')
+    ad_account_id = models.CharField(max_length=64, blank=True, default='')
+    ad_account_name = models.CharField(max_length=200, blank=True, default='')
+
+    # Encrypted at rest via Fernet (never exposed via serializers).
+    encrypted_page_token = models.TextField(blank=True, default='')
+    encrypted_user_token = models.TextField(blank=True, default='')
+    token_expires_at = models.DateTimeField(null=True, blank=True)
+
+    webhook_subscribed = models.BooleanField(default=False)
+    target_type = models.CharField(max_length=20, choices=TARGET_CHOICES, default='lead_campaign')
+    target_campaign = models.ForeignKey(
+        'lead_ops.LeadCampaign',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='meta_ad_connections',
+    )
+    target_pipeline = models.ForeignKey(
+        'crm.Pipeline',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='meta_ad_connections',
+    )
+    assign_to_group = models.ForeignKey(
+        'lead_ops.EmployeeGroup',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='meta_ad_connections',
+    )
+    dataset_pixel_id = models.CharField(max_length=64, blank=True, default='')
+
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='active')
+    last_error = models.TextField(blank=True, default='')
+    last_lead_at = models.DateTimeField(null=True, blank=True)
+    last_insights_sync_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['tenant', 'page_id'],
+                name='uniq_meta_conn_tenant_page',
+            ),
+        ]
+        indexes = [
+            models.Index(fields=['page_id', 'status'], name='idx_meta_conn_page_status'),
+        ]
+
+    def __str__(self):
+        return f"MetaAdConnection({self.page_name or self.page_id}, {self.status})"
+
+
+class MetaLeadWebhookEvent(models.Model):
+    """Durable inbox and dead-letter log for incoming Meta leadgen webhook events."""
+
+    STATUS_CHOICES = [
+        ('received', 'Received'),
+        ('processing', 'Processing'),
+        ('processed', 'Processed'),
+        ('duplicate', 'Duplicate'),
+        ('failed', 'Failed'),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name='crm_meta_webhook_events',
+    )
+    connection = models.ForeignKey(
+        MetaAdConnection,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='webhook_events',
+    )
+    page_id = models.CharField(max_length=64, db_index=True)
+    leadgen_id = models.CharField(max_length=64)
+    form_id = models.CharField(max_length=64, blank=True, default='')
+    ad_id = models.CharField(max_length=64, blank=True, default='')
+    campaign_id = models.CharField(max_length=64, blank=True, default='')
+    raw_payload = models.JSONField(default=dict, blank=True)
+    status = models.CharField(max_length=15, choices=STATUS_CHOICES, default='received')
+    attempts = models.PositiveSmallIntegerField(default=0)
+    error_message = models.TextField(blank=True, default='')
+    created_lead = models.ForeignKey(
+        'lead_ops.Lead',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='meta_webhook_events',
+    )
+    created_deal = models.ForeignKey(
+        'crm.Deal',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='meta_webhook_events',
+    )
+    created_contact = models.ForeignKey(
+        'crm.Contact',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='meta_webhook_events',
+    )
+    processed_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['page_id', 'leadgen_id'],
+                name='uniq_meta_webhook_page_leadgen',
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=['status', 'created_at'],
+                condition=Q(status__in=['received', 'failed']),
+                name='idx_meta_evt_retry_queue',
+            ),
+        ]
+
+    def __str__(self):
+        return f"MetaLeadWebhookEvent({self.page_id}:{self.leadgen_id}, {self.status})"
+
+
+class MetaAdInsightDaily(models.Model):
+    """Daily aggregated spend, impressions, clicks, and lead count per Meta campaign."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='crm_meta_insights',
+    )
+    connection = models.ForeignKey(
+        MetaAdConnection,
+        on_delete=models.CASCADE,
+        related_name='daily_insights',
+    )
+    date = models.DateField()
+    meta_campaign_id = models.CharField(max_length=64)
+    meta_campaign_name = models.CharField(max_length=255, blank=True, default='')
+    currency = models.CharField(max_length=8, default='INR')
+    spend = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    impressions = models.PositiveBigIntegerField(default=0)
+    clicks = models.PositiveBigIntegerField(default=0)
+    leads_count = models.PositiveIntegerField(default=0)
+    synced_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-date', 'meta_campaign_name']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['connection', 'date', 'meta_campaign_id'],
+                name='uniq_meta_insight_day_campaign',
+            ),
+        ]
+        indexes = [
+            models.Index(fields=['tenant', 'date'], name='idx_meta_insight_tenant_date'),
+        ]
+
+    def __str__(self):
+        return f"MetaAdInsightDaily({self.meta_campaign_name or self.meta_campaign_id} @ {self.date})"

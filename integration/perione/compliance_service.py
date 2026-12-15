@@ -312,10 +312,16 @@ def _build_transfer_ewb_payload(transfer: StockTransfer, tenant, transport: dict
     }
 
 
-def _build_einvoice_payload(invoice: SalesInvoice, tenant, creds_gstin: str) -> dict[str, Any]:
+def _build_einvoice_payload(
+    invoice: SalesInvoice,
+    tenant,
+    creds_gstin: str,
+    from_pincode: str = '',
+    to_pincode: str = '',
+) -> dict[str, Any]:
     customer = invoice.customer
-    from_pin = _digits_only(getattr(tenant, 'pincode', ''))
-    to_pin = _digits_only(getattr(customer, 'pincode', ''))
+    from_pin = _digits_only(from_pincode or getattr(tenant, 'pincode', ''))
+    to_pin = _digits_only(to_pincode or getattr(customer, 'pincode', ''))
     from_state = _state_code(creds_gstin[:2])
     to_gstin = (customer.gstin if customer and customer.gstin else '').strip().upper()
     to_state = _state_code(to_gstin[:2] if to_gstin else invoice.place_of_supply) or from_state
@@ -693,7 +699,14 @@ def cancel_eway_bill(tenant, ewb_id: str, data: dict[str, Any], expected_version
         return EWayBill.objects.select_related('invoice', 'delivery_challan', 'stock_transfer').get(pk=ewb_id)
 
 
-def generate_einvoice_for_invoice(tenant, invoice_id: str, idempotency_key: str = '', request_id: str = '') -> tuple[EInvoice, bool]:
+def generate_einvoice_for_invoice(
+    tenant,
+    invoice_id: str,
+    idempotency_key: str = '',
+    request_id: str = '',
+    from_pincode: str = '',
+    to_pincode: str = '',
+) -> tuple[EInvoice, bool]:
     idem = idempotency_key or f'{tenant.id}:EINV:{invoice_id}:generate'
     gw = PeriOneGateway(tenant, request_id=request_id)
     cfg = gw.get_or_create_config()
@@ -701,7 +714,7 @@ def generate_einvoice_for_invoice(tenant, invoice_id: str, idempotency_key: str 
     is_demo = cfg.mode != 'live'
 
     invoice = _load_document(tenant, 'INV', str(invoice_id))
-    payload = _build_einvoice_payload(invoice, tenant, creds.gstin)
+    payload = _build_einvoice_payload(invoice, tenant, creds.gstin, from_pincode=from_pincode, to_pincode=to_pincode)
     validate_einvoice_payload(payload)
 
     # TX1: Claim
@@ -775,7 +788,12 @@ def generate_edi_for_invoice(
     ewb_obj = None
     if is_b2b and cfg.einvoice_enabled:
         einvoice_obj, _ = generate_einvoice_for_invoice(
-            tenant, invoice_id, idempotency_key=f'{idempotency_key}:einv' if idempotency_key else '', request_id=request_id
+            tenant,
+            invoice_id,
+            idempotency_key=f'{idempotency_key}:einv' if idempotency_key else '',
+            request_id=request_id,
+            from_pincode=str(transport.get('from_pincode') or ''),
+            to_pincode=str(transport.get('to_pincode') or ''),
         )
 
     if cfg.ewaybill_enabled and (above_threshold or transport.get('force_ewb')):

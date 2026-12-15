@@ -518,7 +518,12 @@ def generate_einvoice_view(request):
         return _error(rid, [{'code': 'REQUIRED', 'field': 'invoice_id', 'message': 'invoice_id is required.'}], 400)
     try:
         einv, created = generate_einvoice_for_invoice(
-            tenant, invoice_id, idempotency_key=request.headers.get('Idempotency-Key', ''), request_id=rid
+            tenant,
+            invoice_id,
+            idempotency_key=request.headers.get('Idempotency-Key', ''),
+            request_id=rid,
+            from_pincode=str(request.data.get('from_pincode') or ''),
+            to_pincode=str(request.data.get('to_pincode') or ''),
         )
         return _finalize(
             Response({**_serialize_einvoice(einv), 'idempotent_replay': not created}, status=status.HTTP_201_CREATED if created else 200),

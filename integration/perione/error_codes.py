@@ -21,7 +21,7 @@ NIC_ERROR_MAP: dict[str, tuple[str, str]] = {
     '224': ('to_pincode', 'Invalid destination pincode (must be a valid 6-digit Indian pincode).'),
     '225': ('from_pincode', 'Invalid source pincode (must be a valid 6-digit Indian pincode).'),
     '232': ('trans_mode', 'Invalid transport mode (use 1=Road, 2=Rail, 3=Air, 4=Ship).'),
-    '238': ('vehicle_no', 'Invalid vehicle number format (e.g. KA01AB1234).'),
+    '238': ('auth_token', 'Invalid or expired NIC auth token. Please retry to refresh authentication.'),
     '306': ('vehicle_no', 'Vehicle number is required for Road transport when Part-B is filled.'),
     '307': ('trans_doc_no', 'Transporter document number is required for Rail/Air/Ship.'),
     '312': ('doc_no', 'An active e-Way Bill already exists for this document number.'),

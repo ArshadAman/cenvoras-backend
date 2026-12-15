@@ -295,7 +295,7 @@ class PeriOneClient:
     ) -> tuple[dict[str, Any], int]:
         url = f'{self.creds.base_url.rstrip("/")}/ewaybillapi/v1.03/ewayapi/{endpoint.lstrip("/")}'
         query = {'email': self.creds.email, **(params or {})}
-        headers = self._base_headers(include_auth_token=False)
+        headers = self._base_headers(include_auth_token=True)
         resp = self._do_request(
             method, url, headers=headers, params=query, json_body=json_body, safe_retry=(method == 'GET')
         )

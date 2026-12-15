@@ -30,6 +30,15 @@ from crm.views_forms import (
     WebFormViewSet,
     WebhookLeadIngestAPIView,
 )
+from crm.views_integrations import (
+    MetaAdConnectionViewSet,
+    MetaInsightsSummaryAPIView,
+    MetaOAuthCallbackAPIView,
+    MetaOAuthUrlAPIView,
+    MetaPendingAssetsAPIView,
+    MetaWebhookAPIView,
+    MetaWebhookEventViewSet,
+)
 from crm.views_onboarding import ApplyIndustryTemplateAPIView, CRMSettingsAPIView
 from crm.views_pipeline import ConvertLeadAPIView, DealViewSet, PipelineViewSet
 
@@ -55,6 +64,8 @@ router.register(r'scripts', CallScriptViewSet, basename='crm-scripts')
 router.register(r'templates', MessageTemplateViewSet, basename='crm-templates')
 router.register(r'webforms', WebFormViewSet, basename='crm-webforms')
 router.register(r'imports', ImportJobViewSet, basename='crm-imports')
+router.register(r'integrations/meta/connections', MetaAdConnectionViewSet, basename='crm-meta-connections')
+router.register(r'integrations/meta/events', MetaWebhookEventViewSet, basename='crm-meta-events')
 
 urlpatterns = [
     path('health/', crm_health, name='crm-health'),
@@ -70,5 +81,10 @@ urlpatterns = [
     path('analytics/overview/', CRMSmartDashboardAPIView.as_view(), name='crm-analytics-overview'),
     path('analytics/forecast/', CRMRevenueForecastAPIView.as_view(), name='crm-analytics-forecast'),
     path('analytics/leaderboard/', CRMRepLeaderboardAPIView.as_view(), name='crm-analytics-leaderboard'),
+    path('integrations/meta/auth-url/', MetaOAuthUrlAPIView.as_view(), name='crm-meta-auth-url'),
+    path('integrations/meta/callback/', MetaOAuthCallbackAPIView.as_view(), name='crm-meta-callback'),
+    path('integrations/meta/pending-assets/', MetaPendingAssetsAPIView.as_view(), name='crm-meta-pending-assets'),
+    path('integrations/meta/webhook/', MetaWebhookAPIView.as_view(), name='crm-meta-webhook'),
+    path('integrations/meta/insights/', MetaInsightsSummaryAPIView.as_view(), name='crm-meta-insights'),
     path('', include(router.urls)),
 ]

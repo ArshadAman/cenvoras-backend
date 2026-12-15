@@ -25,3 +25,8 @@ from .models_engagement import (  # noqa: F401
     WebForm,
     generate_webhook_token,
 )
+from .models_integrations import (  # noqa: F401
+    MetaAdConnection,
+    MetaAdInsightDaily,
+    MetaLeadWebhookEvent,
+)

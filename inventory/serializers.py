@@ -121,8 +121,9 @@ class WarehouseSerializer(serializers.ModelSerializer):
         model = Warehouse
         fields = [
             'id', 'name', 'code', 'address', 'state', 'contact_person',
-            'phone', 'email', 'warehouse_type', 'gstin', 'is_active',
-            'archived_at', 'archive_reason', 'total_quantity', 'created_by', 'created_at',
+            'phone', 'email', 'warehouse_type', 'gstin',
+            'dl_number_20b', 'dl_number_21b', 'dl_expiry_date',
+            'is_active', 'archived_at', 'archive_reason', 'total_quantity', 'created_by', 'created_at',
         ]
         read_only_fields = ['id', 'archived_at', 'total_quantity', 'created_by', 'created_at']
 
@@ -280,6 +281,19 @@ class StockTransferSerializer(TenantScopedSerializerMixin, serializers.ModelSeri
     def get_warnings(self, obj):
         from .transfer_service import transfer_warnings
         return transfer_warnings(obj.total_value or 0)
+
+    def validate(self, attrs):
+        request = self.context.get('request')
+        if request and getattr(request, 'user', None) and not self.instance:
+            src = attrs.get('source_warehouse')
+            if src:
+                from users.warehouse_access import user_can_access_warehouse
+                src_id = src.id if hasattr(src, 'id') else src
+                if not user_can_access_warehouse(request.user, src_id):
+                    raise serializers.ValidationError({
+                        'source_warehouse': 'You are not authorized to transfer stock out of this warehouse/store.'
+                    })
+        return attrs
 
     def update(self, instance, validated_data):
         # Stock and the journal are posted once at creation; editing lines/locations would desync them.

@@ -658,6 +658,30 @@ class TeamMemberSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("Cannot assign admin role to team members.")
         return value
 
+    def validate_permissions(self, value):
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            raise serializers.ValidationError("Permissions must be a JSON object.")
+        allowed_wh = value.get('allowed_warehouses')
+        if allowed_wh is not None:
+            if not isinstance(allowed_wh, list):
+                raise serializers.ValidationError("allowed_warehouses must be a list of warehouse IDs.")
+            cleaned_ids = [str(w).strip() for w in allowed_wh if str(w).strip()]
+            request = self.context.get('request')
+            tenant = getattr(request.user, 'active_tenant', request.user) if request and getattr(request, 'user', None) else None
+            if tenant and cleaned_ids:
+                from inventory.models import Warehouse
+                valid_ids = {
+                    str(wid)
+                    for wid in Warehouse.objects.filter(created_by=tenant, id__in=cleaned_ids).values_list('id', flat=True)
+                }
+                invalid = [wid for wid in cleaned_ids if wid not in valid_ids]
+                if invalid:
+                    raise serializers.ValidationError("One or more selected warehouses do not belong to your workspace.")
+            value = {**value, 'allowed_warehouses': cleaned_ids}
+        return value
+
     def _write_team_audit(self, action, member, changes=None):
         try:
             from audit_log.models import AuditLog

@@ -23,6 +23,7 @@ from crm.meta_client import (
     build_oauth_url,
     exchange_code_for_token,
     exchange_long_lived_token,
+    fetch_ad_account_pixels,
     fetch_ad_accounts,
     fetch_me,
     fetch_page_lead_forms,
@@ -125,6 +126,21 @@ class MetaOAuthCallbackAPIView(APIView):
             me = fetch_me(user_token)
             pages = fetch_pages(user_token)
             ad_accounts = fetch_ad_accounts(user_token)
+            pixels = []
+            for acct in ad_accounts[:10]:  # bounded fan-out during OAuth callback
+                acct_id = str(acct.get('id') or '')
+                if not acct_id:
+                    continue
+                try:
+                    for px in fetch_ad_account_pixels(acct_id, user_token):
+                        if px.get('id'):
+                            pixels.append({
+                                'id': str(px['id']),
+                                'name': str(px.get('name') or f"Dataset {px['id']}"),
+                                'ad_account_id': acct_id,
+                            })
+                except (MetaAPIError, MetaCircuitOpenError) as px_exc:
+                    logger.info('Skipping pixel auto-fetch for %s: %s', acct_id, px_exc)
         except (MetaAPIError, MetaCircuitOpenError) as exc:
             logger.warning('Meta OAuth exchange failed: %s', exc)
             return _frontend_settings_redirect({'tab': 'integrations', 'meta_error': 'oauth_failed'})
@@ -162,6 +178,7 @@ class MetaOAuthCallbackAPIView(APIView):
                     for a in ad_accounts
                     if a.get('id')
                 ],
+                'pixels': pixels,
             },
             timeout=PENDING_SESSION_TTL,
         )
@@ -193,6 +210,7 @@ class MetaPendingAssetsAPIView(APIView):
                 for p in pending.get('pages') or []
             ],
             'ad_accounts': pending.get('ad_accounts') or [],
+            'pixels': pending.get('pixels') or [],
         })
 
 
@@ -427,6 +445,29 @@ class MetaAdConnectionViewSet(viewsets.ModelViewSet):
             )
         backfill_meta_form_leads_task.delay(str(conn.id), days=days)
         return Response({'status': 'queued', 'days': days})
+
+    @action(detail=True, methods=['get'], url_path='pixels')
+    def pixels(self, request, pk=None):
+        conn = self.get_object()
+        if not conn.ad_account_id or conn.status != 'active':
+            return Response({'pixels': []})
+        try:
+            user_token = decrypt_meta_token(conn.encrypted_user_token or conn.encrypted_page_token)
+            raw_pixels = fetch_ad_account_pixels(conn.ad_account_id, user_token)
+            return Response({
+                'pixels': [
+                    {
+                        'id': str(px['id']),
+                        'name': str(px.get('name') or f"Dataset {px['id']}"),
+                        'ad_account_id': conn.ad_account_id,
+                    }
+                    for px in raw_pixels
+                    if px.get('id')
+                ]
+            })
+        except (MetaAPIError, MetaCircuitOpenError, ValueError) as exc:
+            logger.warning('Could not fetch pixels for conn=%s: %s', conn.id, exc)
+            return Response({'pixels': [], 'warning': str(exc)})
 
 
 class MetaWebhookAPIView(APIView):

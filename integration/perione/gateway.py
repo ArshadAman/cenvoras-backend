@@ -1,4 +1,4 @@
-"""High-level PeriOne gateway resolving BYOK vs master keys, sandbox/live mode, quota & usage logs."""
+"""High-level PeriOne gateway resolving unified env config / BYOK, quota reservation & usage logs."""
 import time
 from datetime import datetime
 from typing import Any, Callable, Optional
@@ -8,19 +8,9 @@ from django.core.cache import cache
 from django.db import transaction
 from django.db.models import F
 
-from .client import (
-    PeriOneAPIError,
-    PeriOneClient,
-    PeriOneCredentials,
-    simulated_cancel_eway_bill,
-    simulated_extend_validity,
-    simulated_generate_einvoice,
-    simulated_generate_eway_bill,
-    simulated_gstin_details,
-    simulated_hsn_details,
-    simulated_update_part_b,
-)
+from .client import PeriOneAPIError, PeriOneClient, PeriOneConfigError, PeriOneCredentials
 from .models import PeriOneUsageLog, TenantPeriOneConfig
+from .resilience import scrub_secrets
 
 
 class PeriOneQuotaExceededError(PeriOneAPIError):
@@ -28,17 +18,25 @@ class PeriOneQuotaExceededError(PeriOneAPIError):
 
 
 class PeriOneGateway:
-    """Single entry point for all PeriOne E-Way Bill, e-Invoice, and GST lookups."""
+    """
+    Single entry point for all PeriOne E-Way Bill, e-Invoice, and GST lookups.
+    Uses ONE unified PERIONE_* env set (swap .env values only when moving Sandbox -> Live).
+    """
 
-    def __init__(self, tenant):
+    def __init__(self, tenant, request_id: str = ''):
         self.tenant = tenant
+        self.request_id = request_id
+
+    @staticmethod
+    def platform_mode() -> str:
+        mode = str(getattr(settings, 'PERIONE_MODE', 'sandbox') or 'sandbox').strip().lower()
+        return 'live' if mode == 'live' else 'sandbox'
 
     def get_or_create_config(self) -> TenantPeriOneConfig:
-        default_mode = getattr(settings, 'PERIONE_DEFAULT_MODE', 'sandbox')
         config, _ = TenantPeriOneConfig.objects.get_or_create(
             tenant=self.tenant,
             defaults={
-                'mode': default_mode if default_mode in ('sandbox', 'live') else 'sandbox',
+                'mode': self.platform_mode(),
                 'gstin': getattr(self.tenant, 'gstin', '') or '',
             },
         )
@@ -46,61 +44,51 @@ class PeriOneGateway:
 
     def resolve_credentials(self, service: str, config: Optional[TenantPeriOneConfig] = None) -> PeriOneCredentials:
         cfg = config or self.get_or_create_config()
-        mode = cfg.mode or 'sandbox'
+        mode = self.platform_mode() if cfg.mode not in ('sandbox', 'live') else cfg.mode
+        base_url = getattr(settings, 'PERIONE_BASE_URL', 'https://staging.perione.in')
 
-        if mode == 'live':
-            base_url = getattr(settings, 'PERIONE_LIVE_BASE_URL', 'https://api.perione.in')
-            if service == 'eway' and cfg.has_byok_eway:
-                cid, csec = cfg.get_byok_eway_credentials()
-                email = cfg.byok_email or getattr(settings, 'PERIONE_LIVE_EMAIL', '')
-            elif service == 'einvoice' and cfg.has_byok_einv:
-                cid, csec = cfg.get_byok_einv_credentials()
-                email = cfg.byok_email or getattr(settings, 'PERIONE_LIVE_EMAIL', '')
-            elif service == 'eway':
-                cid = getattr(settings, 'PERIONE_EWAY_LIVE_CLIENT_ID', '')
-                csec = getattr(settings, 'PERIONE_EWAY_LIVE_CLIENT_SECRET', '')
-                email = getattr(settings, 'PERIONE_LIVE_EMAIL', '')
-            else:
-                cid = getattr(settings, 'PERIONE_EINV_LIVE_CLIENT_ID', '')
-                csec = getattr(settings, 'PERIONE_EINV_LIVE_CLIENT_SECRET', '')
-                email = getattr(settings, 'PERIONE_LIVE_EMAIL', '')
-            return PeriOneCredentials(
-                service=service,
-                mode='live',
-                base_url=base_url,
-                email=email,
-                client_id=cid,
-                client_secret=csec,
-                username=cfg.nic_username,
-                password=cfg.get_nic_password(),
-                gstin=cfg.gstin or getattr(self.tenant, 'gstin', '') or '',
-                ip_address=getattr(settings, 'PERIONE_SANDBOX_IP_ADDRESS', '0.0.0.0'),
-            )
-
-        # Sandbox Demo Mode: zero user setup required — Cenvora-managed env creds
-        base_url = getattr(settings, 'PERIONE_SANDBOX_BASE_URL', 'https://staging.perione.in')
-        if service == 'eway':
-            cid = getattr(settings, 'PERIONE_EWAY_SANDBOX_CLIENT_ID', '')
-            csec = getattr(settings, 'PERIONE_EWAY_SANDBOX_CLIENT_SECRET', '')
+        if service == 'eway' and cfg.has_byok_eway:
+            cid, csec = cfg.get_byok_eway_credentials()
+            email = cfg.byok_email or getattr(settings, 'PERIONE_EMAIL', '')
+        elif service == 'einvoice' and cfg.has_byok_einv:
+            cid, csec = cfg.get_byok_einv_credentials()
+            email = cfg.byok_email or getattr(settings, 'PERIONE_EMAIL', '')
+        elif service == 'eway':
+            cid = getattr(settings, 'PERIONE_EWAY_CLIENT_ID', '')
+            csec = getattr(settings, 'PERIONE_EWAY_CLIENT_SECRET', '')
+            email = getattr(settings, 'PERIONE_EMAIL', '')
         else:
-            cid = getattr(settings, 'PERIONE_EINV_SANDBOX_CLIENT_ID', '')
-            csec = getattr(settings, 'PERIONE_EINV_SANDBOX_CLIENT_SECRET', '')
+            cid = getattr(settings, 'PERIONE_EINV_CLIENT_ID', '')
+            csec = getattr(settings, 'PERIONE_EINV_CLIENT_SECRET', '')
+            email = getattr(settings, 'PERIONE_EMAIL', '')
+
+        # In live mode, prefer tenant's own connected NIC API user credentials; in sandbox, use platform defaults
+        if mode == 'live' and cfg.has_live_nic_auth:
+            username = cfg.nic_username
+            password = cfg.get_nic_password()
+            gstin = cfg.gstin or getattr(self.tenant, 'gstin', '') or ''
+        else:
+            username = getattr(settings, 'PERIONE_DEFAULT_USERNAME', '') or cfg.nic_username
+            password = getattr(settings, 'PERIONE_DEFAULT_PASSWORD', '') or cfg.get_nic_password()
+            gstin = getattr(settings, 'PERIONE_DEFAULT_GSTIN', '') or cfg.gstin or getattr(self.tenant, 'gstin', '') or ''
+
         return PeriOneCredentials(
             service=service,
-            mode='sandbox',
+            mode=mode,
             base_url=base_url,
-            email=getattr(settings, 'PERIONE_SANDBOX_EMAIL', ''),
+            email=email,
             client_id=cid,
             client_secret=csec,
-            username=getattr(settings, 'PERIONE_SANDBOX_USERNAME', ''),
-            password=getattr(settings, 'PERIONE_SANDBOX_PASSWORD', ''),
-            gstin=getattr(settings, 'PERIONE_SANDBOX_GSTIN', '29AARFB4347G000'),
-            ip_address=getattr(settings, 'PERIONE_SANDBOX_IP_ADDRESS', '0.0.0.0'),
+            username=username,
+            password=password,
+            gstin=gstin,
+            ip_address=getattr(settings, 'PERIONE_IP_ADDRESS', '0.0.0.0'),
         )
 
-    def _consume_quota(self, config: TenantPeriOneConfig, is_demo: bool) -> None:
+    def reserve_credit(self, config: TenantPeriOneConfig, is_demo: bool) -> bool:
+        """Short atomic TX reserving 1 credit BEFORE making any external HTTP call."""
         if is_demo:
-            return
+            return False
         current_month = datetime.now().strftime('%Y-%m')
         with transaction.atomic():
             locked = TenantPeriOneConfig.objects.select_for_update().get(pk=config.pk)
@@ -110,55 +98,44 @@ class PeriOneGateway:
                 locked.save(update_fields=['used_credits', 'quota_reset_month', 'updated_at'])
             if locked.used_credits >= locked.monthly_quota:
                 raise PeriOneQuotaExceededError(
-                    'Monthly PeriOne compliance API quota exceeded. Upgrade plan or configure BYOK.',
-                    status_code=402,
+                    'Monthly compliance API quota exceeded. Upgrade plan or configure BYOK.',
+                    status_code=429,
                 )
             TenantPeriOneConfig.objects.filter(pk=locked.pk).update(used_credits=F('used_credits') + 1)
+        return True
+
+    def refund_credit(self, config: TenantPeriOneConfig, reserved: bool) -> None:
+        if not reserved:
+            return
+        TenantPeriOneConfig.objects.filter(pk=config.pk, used_credits__gt=0).update(
+            used_credits=F('used_credits') - 1
+        )
 
     def _execute(
         self,
         service: str,
         action: str,
-        live_fn: Callable[[PeriOneClient], tuple[dict[str, Any], int]],
-        simulated_fn: Callable[[], dict[str, Any]],
+        fn: Callable[[PeriOneClient], tuple[dict[str, Any], int]],
         *,
         idempotency_key: str = '',
         reference_model: str = '',
         reference_id: str = '',
-        consume_credit: bool = True,
+        consume_credit: bool = False,
+        config: Optional[TenantPeriOneConfig] = None,
     ) -> dict[str, Any]:
-        cfg = self.get_or_create_config()
+        cfg = config or self.get_or_create_config()
         is_demo = cfg.mode != 'live'
         creds = self.resolve_credentials(service, cfg)
-        if consume_credit:
-            self._consume_quota(cfg, is_demo=is_demo)
-
-        started = time.monotonic()
         if not creds.is_configured:
-            if is_demo:
-                data = simulated_fn()
-                latency_ms = int((time.monotonic() - started) * 1000)
-                PeriOneUsageLog.objects.create(
-                    tenant=self.tenant,
-                    service=service,
-                    action=action,
-                    status='simulated',
-                    is_demo=True,
-                    http_status=200,
-                    latency_ms=latency_ms,
-                    idempotency_key=idempotency_key,
-                    reference_model=reference_model,
-                    reference_id=str(reference_id) if reference_id else '',
-                )
-                return {**data, '_meta': {'mode': 'sandbox', 'is_demo': True, 'simulated': True}}
-            raise PeriOneAPIError(
-                'Live PeriOne/NIC credentials are not configured for this tenant. Connect your GSTIN first.',
-                status_code=400,
+            raise PeriOneConfigError(
+                f'PeriOne {service} is not configured. Set {", ".join(creds.missing_fields)} in .env.'
             )
 
-        client = PeriOneClient(creds)
+        reserved = self.reserve_credit(cfg, is_demo=is_demo) if consume_credit else False
+        started = time.monotonic()
+        client = PeriOneClient(creds, request_id=self.request_id)
         try:
-            data, http_status = live_fn(client)
+            data, http_status = fn(client)
             latency_ms = int((time.monotonic() - started) * 1000)
             PeriOneUsageLog.objects.create(
                 tenant=self.tenant,
@@ -172,8 +149,10 @@ class PeriOneGateway:
                 reference_model=reference_model,
                 reference_id=str(reference_id) if reference_id else '',
             )
-            return {**data, '_meta': {'mode': cfg.mode, 'is_demo': is_demo, 'simulated': False}}
+            return {**scrub_secrets(data), '_meta': {'mode': cfg.mode, 'is_demo': is_demo}}
         except PeriOneAPIError as exc:
+            if not exc.is_timeout:
+                self.refund_credit(cfg, reserved)
             latency_ms = int((time.monotonic() - started) * 1000)
             PeriOneUsageLog.objects.create(
                 tenant=self.tenant,
@@ -186,57 +165,66 @@ class PeriOneGateway:
                 idempotency_key=idempotency_key,
                 reference_model=reference_model,
                 reference_id=str(reference_id) if reference_id else '',
-                error_message=exc.message[:1000],
+                error_message=str(exc.message)[:1000],
             )
             raise
+
+    def test_connection(self) -> dict[str, Any]:
+        """Verify live PeriOne authentication for both E-Way Bill and e-Invoice credentials."""
+        cfg = self.get_or_create_config()
+        results: dict[str, Any] = {'mode': cfg.mode, 'base_url': getattr(settings, 'PERIONE_BASE_URL', '')}
+        for svc in ('eway', 'einvoice'):
+            started = time.monotonic()
+            try:
+                creds = self.resolve_credentials(svc, cfg)
+                client = PeriOneClient(creds, request_id=self.request_id)
+                token = client.get_auth_token(force_refresh=True)
+                results[svc] = {
+                    'ok': bool(token),
+                    'latency_ms': int((time.monotonic() - started) * 1000),
+                    'gstin': creds.gstin,
+                }
+            except PeriOneAPIError as exc:
+                results[svc] = {
+                    'ok': False,
+                    'latency_ms': int((time.monotonic() - started) * 1000),
+                    'error': exc.message,
+                }
+        return results
 
     # ─── E-Way Bill Core v1 ─────────────────────────────────────────────────
 
     def generate_eway_bill(self, payload: dict[str, Any], **meta) -> dict[str, Any]:
-        return self._execute(
-            'eway',
-            'genewaybill',
-            lambda c: c.request_eway('POST', 'genewaybill', json_body=payload),
-            lambda: simulated_generate_eway_bill(payload),
-            **meta,
-        )
+        return self._execute('eway', 'genewaybill', lambda c: c.request_eway('POST', 'genewaybill', json_body=payload), **meta)
 
     def update_part_b(self, payload: dict[str, Any], **meta) -> dict[str, Any]:
-        return self._execute(
-            'eway',
-            'vehewb',
-            lambda c: c.request_eway('POST', 'vehewb', json_body=payload),
-            lambda: simulated_update_part_b(payload),
-            **meta,
-        )
+        return self._execute('eway', 'vehewb', lambda c: c.request_eway('POST', 'vehewb', json_body=payload), **meta)
 
     def cancel_eway_bill(self, payload: dict[str, Any], **meta) -> dict[str, Any]:
-        return self._execute(
-            'eway',
-            'canewb',
-            lambda c: c.request_eway('POST', 'canewb', json_body=payload),
-            lambda: simulated_cancel_eway_bill(payload),
-            **meta,
-        )
+        return self._execute('eway', 'canewb', lambda c: c.request_eway('POST', 'canewb', json_body=payload), **meta)
 
     def extend_eway_validity(self, payload: dict[str, Any], **meta) -> dict[str, Any]:
+        return self._execute('eway', 'extendvalidity', lambda c: c.request_eway('POST', 'extendvalidity', json_body=payload), **meta)
+
+    def get_eway_bill_details(self, ewb_no: str, **meta) -> dict[str, Any]:
+        return self._execute('eway', 'getewaybill', lambda c: c.request_eway('GET', 'getewaybill', params={'ewbNo': ewb_no}), **meta)
+
+    def get_eway_bill_by_consigner_doc(self, doc_type: str, doc_no: str, **meta) -> dict[str, Any]:
         return self._execute(
             'eway',
-            'extendvalidity',
-            lambda c: c.request_eway('POST', 'extendvalidity', json_body=payload),
-            lambda: simulated_extend_validity(payload),
+            'getewaybillgeneratedbyconsigner',
+            lambda c: c.request_eway('GET', 'getewaybillgeneratedbyconsigner', params={'docType': doc_type, 'docNo': doc_no}),
             **meta,
         )
 
-    def get_eway_bill_details(self, ewb_no: str, **meta) -> dict[str, Any]:
-        return self._execute(
-            'eway',
-            'getewaybill',
-            lambda c: c.request_eway('GET', 'getewaybill', params={'ewbNo': ewb_no}),
-            lambda: {'status_cd': '1', 'ewbNo': ewb_no, 'status': 'ACT', 'is_simulated': True},
-            consume_credit=False,
-            **meta,
-        )
+    def get_error_list(self) -> dict[str, Any]:
+        cache_key = 'perione:eway:error_list'
+        cached = cache.get(cache_key)
+        if cached:
+            return cached
+        res = self._execute('eway', 'geterrorlist', lambda c: c.request_eway('GET', 'geterrorlist'))
+        cache.set(cache_key, res, timeout=86400)
+        return res
 
     # ─── GSTIN & HSN Lookups (cached) ───────────────────────────────────────
 
@@ -247,13 +235,11 @@ class PeriOneGateway:
         if cached:
             return cached
         res = self._execute(
-            'gst',
+            'eway',
             'getgstindetails',
             lambda c: c.request_eway('GET', 'getgstindetails', params={'GSTIN': normalized}),
-            lambda: simulated_gstin_details(normalized),
             reference_model='GSTIN',
             reference_id=normalized,
-            consume_credit=False,
         )
         cache.set(cache_key, res, timeout=3600)
         return res
@@ -265,13 +251,11 @@ class PeriOneGateway:
         if cached:
             return cached
         res = self._execute(
-            'gst',
+            'eway',
             'gethsndetailsbyhsncode',
             lambda c: c.request_eway('GET', 'gethsndetailsbyhsncode', params={'hsncode': normalized}),
-            lambda: simulated_hsn_details(normalized),
             reference_model='HSN',
             reference_id=normalized,
-            consume_credit=False,
         )
         cache.set(cache_key, res, timeout=86400)
         return res
@@ -279,28 +263,18 @@ class PeriOneGateway:
     # ─── e-Invoice Core v1 ──────────────────────────────────────────────────
 
     def generate_einvoice(self, payload: dict[str, Any], **meta) -> dict[str, Any]:
-        return self._execute(
-            'einvoice',
-            'GENERATE',
-            lambda c: c.request_einvoice('POST', 'GENERATE', json_body=payload),
-            lambda: simulated_generate_einvoice(payload),
-            **meta,
-        )
+        return self._execute('einvoice', 'GENERATE', lambda c: c.request_einvoice('POST', 'GENERATE', json_body=payload), **meta)
 
     def generate_eway_bill_by_irn(self, payload: dict[str, Any], **meta) -> dict[str, Any]:
+        return self._execute('einvoice', 'GENERATE_EWAYBILL', lambda c: c.request_einvoice('POST', 'GENERATE_EWAYBILL', json_body=payload), **meta)
+
+    def get_irn_by_doc_details(self, doc_type: str, doc_no: str, doc_date: str, **meta) -> dict[str, Any]:
         return self._execute(
             'einvoice',
-            'GENERATE_EWAYBILL',
-            lambda c: c.request_einvoice('POST', 'GENERATE_EWAYBILL', json_body=payload),
-            lambda: simulated_generate_eway_bill(payload),
+            'GETIRNBYDOCDETAILS',
+            lambda c: c.request_einvoice('GET', 'GETIRNBYDOCDETAILS', params={'doctype': doc_type, 'docnum': doc_no, 'docdate': doc_date}),
             **meta,
         )
 
     def cancel_einvoice(self, payload: dict[str, Any], **meta) -> dict[str, Any]:
-        return self._execute(
-            'einvoice',
-            'CANCEL',
-            lambda c: c.request_einvoice('POST', 'CANCEL', json_body=payload),
-            lambda: {'status_cd': '1', 'Irn': payload.get('Irn'), 'CancelDate': datetime.now().strftime('%Y-%m-%d %H:%M:%S'), 'is_simulated': True},
-            **meta,
-        )
+        return self._execute('einvoice', 'CANCEL', lambda c: c.request_einvoice('POST', 'CANCEL', json_body=payload), **meta)

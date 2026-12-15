@@ -157,6 +157,7 @@ class Warehouse(models.Model):
     code = models.CharField(max_length=30, blank=True, default='')
     address = models.TextField(blank=True, null=True)
     state = models.CharField(max_length=100, blank=True, default='')
+    pincode = models.CharField(max_length=10, blank=True, default='', help_text="6-digit Indian pincode for e-Way Bill / e-Invoice")
     contact_person = models.CharField(max_length=100, blank=True, default='')
     phone = models.CharField(max_length=20, blank=True, default='')
     email = models.EmailField(blank=True, default='')

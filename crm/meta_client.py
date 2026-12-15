@@ -268,3 +268,112 @@ def fetch_campaign_insights(ad_account_id: str, user_token: str, since: str, unt
         },
     )
     return data.get('data') or []
+
+
+def hash_meta_email(email: str) -> str:
+    """Normalize and SHA-256 hash an email address per Meta CAPI & Custom Audience spec."""
+    norm = (email or '').strip().lower()
+    if not norm:
+        return ''
+    return hashlib.sha256(norm.encode('utf-8')).hexdigest()
+
+
+def hash_meta_phone(phone: str) -> str:
+    """Normalize phone to digits with default Indian country code (91) and SHA-256 hash."""
+    digits = ''.join(ch for ch in (phone or '') if ch.isdigit())
+    if not digits:
+        return ''
+    if len(digits) == 10:
+        digits = f'91{digits}'
+    return hashlib.sha256(digits.encode('utf-8')).hexdigest()
+
+
+def fetch_page_lead_forms(page_id: str, page_token: str) -> list[dict]:
+    """List Instant Lead Forms belonging to a Facebook Page."""
+    data = _graph_request(
+        'GET',
+        f'/{page_id}/leadgen_forms',
+        params={
+            'fields': 'id,name,status,leads_count,created_time',
+            'limit': 100,
+            'access_token': page_token,
+        },
+    )
+    return data.get('data') or []
+
+
+def fetch_form_leads(
+    form_id: str,
+    page_token: str,
+    since_ts: int | None = None,
+    after: str | None = None,
+    limit: int = 100,
+) -> dict:
+    """Fetch cursor-paginated leads from a specific Meta Lead Form."""
+    import json
+
+    params = {
+        'fields': 'id,created_time,ad_id,ad_name,campaign_id,campaign_name,form_id,field_data',
+        'limit': min(max(limit, 1), 100),
+        'access_token': page_token,
+    }
+    if since_ts:
+        params['filtering'] = json.dumps([
+            {'field': 'time_created', 'operator': 'GREATER_THAN', 'value': int(since_ts)}
+        ])
+    if after:
+        params['after'] = after
+    return _graph_request('GET', f'/{form_id}/leads', params=params)
+
+
+def send_capi_events(pixel_id: str, access_token: str, events: list[dict]) -> dict:
+    """Send server-side Conversions API (CAPI) events to a Meta Dataset / Pixel."""
+    import json
+
+    return _graph_request(
+        'POST',
+        f'/{pixel_id}/events',
+        data={
+            'data': json.dumps(events),
+            'access_token': access_token,
+        },
+    )
+
+
+def create_custom_audience(ad_account_id: str, user_token: str, name: str, description: str = '') -> dict:
+    """Create a CRM Custom Audience inside a Meta Ad Account."""
+    acct = ad_account_id if ad_account_id.startswith('act_') else f'act_{ad_account_id}'
+    return _graph_request(
+        'POST',
+        f'/{acct}/customaudiences',
+        data={
+            'name': name[:100],
+            'subtype': 'CUSTOM',
+            'description': (description or 'Synced automatically by Cenvora CRM')[:200],
+            'customer_file_source': 'USER_PROVIDED_ONLY',
+            'access_token': user_token,
+        },
+    )
+
+
+def update_custom_audience_users(
+    meta_audience_id: str,
+    user_token: str,
+    schema: list[str],
+    data_rows: list[list[str]],
+    action: str = 'add',
+) -> dict:
+    """Add or remove SHA-256 hashed customer rows on a Meta Custom Audience."""
+    import json
+
+    method = 'DELETE' if action == 'remove' else 'POST'
+    payload = {'schema': schema, 'data': data_rows}
+    return _graph_request(
+        method,
+        f'/{meta_audience_id}/users',
+        data={
+            'payload': json.dumps(payload),
+            'access_token': user_token,
+        },
+    )
+

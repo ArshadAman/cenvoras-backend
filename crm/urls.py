@@ -32,6 +32,9 @@ from crm.views_forms import (
 )
 from crm.views_integrations import (
     MetaAdConnectionViewSet,
+    MetaConversionEventViewSet,
+    MetaCustomAudienceViewSet,
+    MetaInsightsCampaignsAPIView,
     MetaInsightsSummaryAPIView,
     MetaOAuthCallbackAPIView,
     MetaOAuthUrlAPIView,
@@ -66,6 +69,8 @@ router.register(r'webforms', WebFormViewSet, basename='crm-webforms')
 router.register(r'imports', ImportJobViewSet, basename='crm-imports')
 router.register(r'integrations/meta/connections', MetaAdConnectionViewSet, basename='crm-meta-connections')
 router.register(r'integrations/meta/events', MetaWebhookEventViewSet, basename='crm-meta-events')
+router.register(r'integrations/meta/capi-events', MetaConversionEventViewSet, basename='crm-meta-capi-events')
+router.register(r'integrations/meta/audiences', MetaCustomAudienceViewSet, basename='crm-meta-audiences')
 
 urlpatterns = [
     path('health/', crm_health, name='crm-health'),
@@ -86,5 +91,6 @@ urlpatterns = [
     path('integrations/meta/pending-assets/', MetaPendingAssetsAPIView.as_view(), name='crm-meta-pending-assets'),
     path('integrations/meta/webhook/', MetaWebhookAPIView.as_view(), name='crm-meta-webhook'),
     path('integrations/meta/insights/', MetaInsightsSummaryAPIView.as_view(), name='crm-meta-insights'),
+    path('integrations/meta/insights/campaigns/', MetaInsightsCampaignsAPIView.as_view(), name='crm-meta-insights-campaigns'),
     path('', include(router.urls)),
 ]

@@ -1,17 +1,27 @@
+import hashlib
 import logging
+import time
 from datetime import timedelta
 from decimal import Decimal
 
 from celery import shared_task
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import F
 from django.utils import timezone
+from django.utils.text import slugify
 
 from crm.meta_client import (
     MetaAPIError,
     MetaCircuitOpenError,
+    create_custom_audience,
     fetch_campaign_insights,
+    fetch_form_leads,
     fetch_leadgen_data,
+    fetch_page_lead_forms,
+    hash_meta_email,
+    hash_meta_phone,
+    send_capi_events,
+    update_custom_audience_users,
 )
 from crm.meta_crypto import decrypt_meta_token
 
@@ -125,12 +135,41 @@ def process_meta_leadgen_event(self, event_id: str) -> dict:
     event.campaign_id = event.campaign_id or str(lead_payload.get('campaign_id') or '')
 
     with transaction.atomic():
+        from crm.models import MetaLeadFormMapping
+
+        form_mapping = None
+        if event.form_id:
+            form_mapping = MetaLeadFormMapping.objects.select_related(
+                'target_campaign', 'target_pipeline', 'assign_to_group'
+            ).filter(
+                connection=connection,
+                meta_form_id=event.form_id,
+                is_active=True,
+            ).first()
+
+        eff_target_type = form_mapping.target_type if form_mapping else connection.target_type
+        eff_campaign = (
+            form_mapping.target_campaign
+            if (form_mapping and form_mapping.target_campaign_id)
+            else connection.target_campaign
+        )
+        eff_pipeline = (
+            form_mapping.target_pipeline
+            if (form_mapping and form_mapping.target_pipeline_id)
+            else connection.target_pipeline
+        )
+        eff_group = (
+            form_mapping.assign_to_group
+            if (form_mapping and form_mapping.assign_to_group_id)
+            else connection.assign_to_group
+        )
+
         assigned_emp = None
-        if connection.assign_to_group_id:
-            members = list(connection.assign_to_group.members.filter(status='active').order_by('id'))
+        if eff_group:
+            members = list(eff_group.members.filter(status='active').order_by('id'))
             if members:
-                idx = (event.attempts + Lead.objects.filter(campaign=connection.target_campaign).count()) % len(members)
-                assigned_emp = members[idx]
+                base_count = Lead.objects.filter(campaign=eff_campaign).count() if eff_campaign else 0
+                assigned_emp = members[(event.attempts + base_count) % len(members)]
 
         meta_context = {
             'source': 'meta_ads',
@@ -149,17 +188,17 @@ def process_meta_leadgen_event(self, event_id: str) -> dict:
         created_deal = None
         dedup_note = ''
 
-        if connection.target_type == 'lead_campaign' and connection.target_campaign_id:
+        if eff_target_type == 'lead_campaign' and eff_campaign:
             # Duplicate policy: attach activity to existing Lead in same campaign instead of duplicating.
             existing_lead = None
             if norm_phone:
                 existing_lead = Lead.objects.filter(
-                    campaign=connection.target_campaign,
+                    campaign=eff_campaign,
                     phone__endswith=norm_phone[-10:],
                 ).first()
             if not existing_lead and parsed['email']:
                 existing_lead = Lead.objects.filter(
-                    campaign=connection.target_campaign,
+                    campaign=eff_campaign,
                     email__iexact=parsed['email'],
                 ).first()
 
@@ -177,7 +216,7 @@ def process_meta_leadgen_event(self, event_id: str) -> dict:
             else:
                 created_lead = Lead.objects.create(
                     tenant=connection.tenant,
-                    campaign=connection.target_campaign,
+                    campaign=eff_campaign,
                     name=parsed['name'],
                     phone=parsed['phone'][:50],
                     email=parsed['email'],
@@ -220,21 +259,21 @@ def process_meta_leadgen_event(self, event_id: str) -> dict:
                 dedup_note = ' (matched existing contact)'
 
             stage = None
-            if connection.target_pipeline_id:
+            if eff_pipeline:
                 stage = PipelineStage.objects.filter(
-                    pipeline=connection.target_pipeline,
+                    pipeline=eff_pipeline,
                     is_won=False,
                     is_lost=False,
-                ).order_by('position').first()
-            if connection.target_pipeline_id and stage:
+                ).order_by('order').first()
+            if eff_pipeline and stage:
                 created_deal = Deal.objects.create(
                     tenant=connection.tenant,
-                    pipeline=connection.target_pipeline,
+                    pipeline=eff_pipeline,
                     stage=stage,
-                    contact=created_contact,
+                    primary_contact=created_contact,
                     title=f"{parsed['name']} — {campaign_name or 'Meta Lead'}"[:200],
                     source='meta_ads',
-                    metadata=meta_context,
+                    custom_data=meta_context,
                 )
             ActivityLog.objects.create(
                 tenant=connection.tenant,
@@ -244,6 +283,11 @@ def process_meta_leadgen_event(self, event_id: str) -> dict:
                 contact=created_contact,
                 deal=created_deal,
                 metadata=meta_context,
+            )
+
+        if form_mapping:
+            MetaLeadFormMapping.objects.filter(pk=form_mapping.pk).update(
+                leads_captured=F('leads_captured') + 1
             )
 
         event.created_lead = created_lead
@@ -347,3 +391,251 @@ def sync_meta_insights_daily(self, connection_id: str | None = None, days_back: 
         conn.save(update_fields=['last_insights_sync_at', 'last_error', 'updated_at'])
 
     return {'status': 'ok', 'synced_rows': synced_rows}
+
+
+def _map_stage_to_capi_event(stage_name: str, is_won: bool = False, is_lost: bool = False) -> str:
+    """Map a CRM pipeline stage to Meta's recommended CRM Conversions API event name."""
+    if is_won:
+        return 'Purchase'
+    if is_lost:
+        return 'LeadLost'
+    low = (stage_name or '').strip().lower()
+    if 'qualif' in low:
+        return 'Lead'
+    if 'discover' in low:
+        return 'QualifiedLead'
+    if 'propos' in low:
+        return 'InitiateCheckout'
+    if 'negotiat' in low:
+        return 'AddPaymentInfo'
+    return (slugify(stage_name) or 'stage_change').replace('-', '_')[:40]
+
+
+def _get_or_create_stage_audience(conn, user_token: str, stage_name: str):
+    from crm.models import MetaCustomAudience
+
+    stage_key = (slugify(stage_name) or 'stage')[:64]
+    existing = MetaCustomAudience.objects.filter(connection=conn, stage_key=stage_key).first()
+    if existing:
+        return existing
+
+    name = f'Cenvora CRM - {stage_name}'[:100]
+    resp = create_custom_audience(conn.ad_account_id, user_token, name)
+    meta_id = str(resp.get('id') or '')
+    if not meta_id:
+        return None
+    aud, _ = MetaCustomAudience.objects.get_or_create(
+        connection=conn,
+        stage_key=stage_key,
+        defaults={
+            'tenant': conn.tenant,
+            'audience_name': name,
+            'meta_audience_id': meta_id,
+        },
+    )
+    return aud
+
+
+@shared_task(
+    bind=True,
+    queue='crm_low',
+    autoretry_for=(MetaCircuitOpenError,),
+    retry_backoff=True,
+    retry_jitter=True,
+    max_retries=5,
+)
+def sync_deal_stage_to_meta_task(
+    self,
+    deal_id: str,
+    prev_stage_name: str = '',
+    new_stage_name: str = '',
+) -> dict:
+    """Non-blocking real-time sync on every Deal stage move: CAPI event + Custom Audience move."""
+    from crm.models import Deal, MetaAdConnection, MetaConversionEvent
+
+    deal = Deal.objects.select_related('tenant', 'primary_contact', 'stage').filter(id=deal_id).first()
+    if not deal:
+        return {'status': 'deal_not_found'}
+
+    stage_name = new_stage_name or (deal.stage.name if deal.stage else '')
+    is_won = bool(deal.stage and deal.stage.is_won)
+    is_lost = bool(deal.stage and deal.stage.is_lost)
+    event_name = _map_stage_to_capi_event(stage_name, is_won=is_won, is_lost=is_lost)
+
+    em_hash = hash_meta_email(deal.primary_contact.email if deal.primary_contact else '')
+    ph_hash = hash_meta_phone(deal.primary_contact.phone if deal.primary_contact else '')
+    leadgen_id = str((deal.custom_data or {}).get('leadgen_id') or '')
+
+    user_data = {}
+    if em_hash:
+        user_data['em'] = [em_hash]
+    if ph_hash:
+        user_data['ph'] = [ph_hash]
+    if leadgen_id:
+        user_data['lead_id'] = leadgen_id
+
+    conns = MetaAdConnection.objects.filter(tenant=deal.tenant, status='active')
+    results = {'capi_sent': 0, 'audiences_updated': 0}
+
+    for conn in conns:
+        try:
+            user_token = decrypt_meta_token(conn.encrypted_user_token or conn.encrypted_page_token)
+        except ValueError:
+            continue
+
+        # 1. Conversions API (CAPI) event if Pixel/Dataset ID is configured.
+        if conn.dataset_pixel_id and user_data:
+            day_bucket = timezone.now().date().isoformat()
+            raw_key = f'{deal.id}:{conn.id}:{stage_name}:{day_bucket}'
+            event_id = hashlib.sha256(raw_key.encode('utf-8')).hexdigest()[:40]
+
+            capi_evt, created = MetaConversionEvent.objects.get_or_create(
+                event_id=event_id,
+                defaults={
+                    'tenant': deal.tenant,
+                    'connection': conn,
+                    'deal': deal,
+                    'stage_name': stage_name[:100],
+                    'meta_event_name': event_name,
+                    'value': Decimal(str(deal.value or 0)),
+                    'currency': 'INR',
+                    'status': 'pending',
+                },
+            )
+            if created or capi_evt.status != 'sent':
+                capi_evt.attempts = (capi_evt.attempts or 0) + 1
+                payload = [{
+                    'event_name': event_name,
+                    'event_time': int(time.time()),
+                    'event_id': event_id,
+                    'action_source': 'system_generated',
+                    'user_data': user_data,
+                    'custom_data': {
+                        'event_source': 'crm',
+                        'lead_event_source': 'Cenvora CRM',
+                        'currency': 'INR',
+                        'value': float(deal.value or 0),
+                    },
+                }]
+                try:
+                    resp = send_capi_events(conn.dataset_pixel_id, user_token, payload)
+                    capi_evt.status = 'sent'
+                    capi_evt.response_trace_id = str(resp.get('fbtrace_id') or '')[:128]
+                    capi_evt.error_message = ''
+                    capi_evt.sent_at = timezone.now()
+                    capi_evt.save(update_fields=['status', 'attempts', 'response_trace_id', 'error_message', 'sent_at'])
+                    results['capi_sent'] += 1
+                except MetaAPIError as exc:
+                    capi_evt.status = 'failed'
+                    capi_evt.error_message = exc.message
+                    capi_evt.save(update_fields=['status', 'attempts', 'error_message'])
+                    if exc.is_token_expired:
+                        conn.status = 'token_expired'
+                        conn.last_error = exc.message
+                        conn.save(update_fields=['status', 'last_error', 'updated_at'])
+
+        # 2. Real-time Custom Audience transition (remove old stage, add new stage).
+        if conn.ad_account_id and (em_hash or ph_hash):
+            schema = []
+            row = []
+            if em_hash:
+                schema.append('EMAIL')
+                row.append(em_hash)
+            if ph_hash:
+                schema.append('PHONE')
+                row.append(ph_hash)
+
+            try:
+                if prev_stage_name and prev_stage_name != stage_name:
+                    prev_aud = _get_or_create_stage_audience(conn, user_token, prev_stage_name)
+                    if prev_aud:
+                        update_custom_audience_users(
+                            prev_aud.meta_audience_id, user_token, schema, [row], action='remove'
+                        )
+                        if prev_aud.member_count_est > 0:
+                            prev_aud.member_count_est = prev_aud.member_count_est - 1
+                        prev_aud.last_synced_at = timezone.now()
+                        prev_aud.save(update_fields=['member_count_est', 'last_synced_at'])
+
+                new_aud = _get_or_create_stage_audience(conn, user_token, stage_name)
+                if new_aud:
+                    update_custom_audience_users(
+                        new_aud.meta_audience_id, user_token, schema, [row], action='add'
+                    )
+                    new_aud.member_count_est = (new_aud.member_count_est or 0) + 1
+                    new_aud.last_synced_at = timezone.now()
+                    new_aud.save(update_fields=['member_count_est', 'last_synced_at'])
+                    results['audiences_updated'] += 1
+            except MetaAPIError as exc:
+                logger.warning('Meta audience sync error conn=%s: %s', conn.id, exc.message)
+
+    return {'status': 'ok', **results}
+
+
+@shared_task(
+    bind=True,
+    queue='crm_low',
+    autoretry_for=(MetaCircuitOpenError,),
+    retry_backoff=True,
+    retry_jitter=True,
+    max_retries=3,
+)
+def backfill_meta_form_leads_task(self, connection_id: str, days: int = 30) -> dict:
+    """Cursor-paginated historical lead backfill reusing MetaLeadWebhookEvent deduplication."""
+    from crm.models import MetaAdConnection, MetaLeadWebhookEvent
+
+    conn = MetaAdConnection.objects.filter(id=connection_id, status='active').first()
+    if not conn:
+        return {'status': 'connection_not_found'}
+
+    try:
+        page_token = decrypt_meta_token(conn.encrypted_page_token)
+        forms = fetch_page_lead_forms(conn.page_id, page_token)
+    except (MetaAPIError, ValueError) as exc:
+        logger.warning('Backfill failed fetching forms for conn=%s: %s', conn.id, exc)
+        return {'status': 'failed', 'error': str(exc)}
+
+    since_ts = int((timezone.now() - timedelta(days=max(1, min(days, 90)))).timestamp())
+    enqueued = 0
+
+    for form in forms:
+        form_id = str(form.get('id') or '')
+        if not form_id:
+            continue
+        after = None
+        for _ in range(20):  # bounded pagination cap (max 2,000 leads/form per run)
+            try:
+                resp = fetch_form_leads(form_id, page_token, since_ts=since_ts, after=after, limit=100)
+            except MetaAPIError as exc:
+                logger.warning('Backfill page error form=%s: %s', form_id, exc.message)
+                break
+            rows = resp.get('data') or []
+            for row in rows:
+                leadgen_id = str(row.get('id') or '')
+                if not leadgen_id:
+                    continue
+                try:
+                    evt, created = MetaLeadWebhookEvent.objects.get_or_create(
+                        page_id=conn.page_id,
+                        leadgen_id=leadgen_id,
+                        defaults={
+                            'tenant': conn.tenant,
+                            'connection': conn,
+                            'form_id': form_id,
+                            'ad_id': str(row.get('ad_id') or ''),
+                            'campaign_id': str(row.get('campaign_id') or ''),
+                            'raw_payload': row,
+                            'status': 'received',
+                        },
+                    )
+                except IntegrityError:
+                    continue
+                if created:
+                    process_meta_leadgen_event.delay(str(evt.id))
+                    enqueued += 1
+
+            after = (resp.get('paging') or {}).get('cursors', {}).get('after')
+            if not after or not (resp.get('paging') or {}).get('next'):
+                break
+
+    return {'status': 'ok', 'enqueued': enqueued, 'forms_scanned': len(forms)}

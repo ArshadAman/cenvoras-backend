@@ -193,6 +193,16 @@ class DealViewSet(viewsets.ModelViewSet):
                 account=deal.account,
             )
 
+            if prev_stage_name != target_stage.name:
+                from crm.tasks_meta import sync_deal_stage_to_meta_task
+
+                _deal_id = str(deal.id)
+                _prev = prev_stage_name
+                _next = target_stage.name
+                transaction.on_commit(
+                    lambda: sync_deal_stage_to_meta_task.delay(_deal_id, _prev, _next)
+                )
+
         return Response(DealSerializer(deal, context={'request': request}).data, status=status.HTTP_200_OK)
 
 

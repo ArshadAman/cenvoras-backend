@@ -348,3 +348,17 @@ class MetaWebhookAndOAuthTests(TestCase):
         self.assertEqual(len(camps), 1)
         self.assertEqual(camps[0]['cost_per_lead'], 100.0)
         self.assertEqual(camps[0]['ctr'], 5.0)
+
+    @patch('crm.views_integrations.fetch_ad_account_pixels')
+    def test_connection_pixels_endpoint(self, mock_pixels):
+        self.conn.ad_account_id = 'act_123456'
+        self.conn.encrypted_user_token = encrypt_meta_token('user_tok_xyz')
+        self.conn.save()
+        mock_pixels.return_value = [{'id': '111222333444', 'name': 'Cenvora CRM Dataset'}]
+        self.client.force_authenticate(self.tenant)
+        with patch('crm.permissions.get_tenant_entitlements', return_value={'has_crm': True}):
+            resp = self.client.get(f'/api/crm/integrations/meta/connections/{self.conn.id}/pixels/')
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()['pixels'], [
+            {'id': '111222333444', 'name': 'Cenvora CRM Dataset', 'ad_account_id': 'act_123456'}
+        ])

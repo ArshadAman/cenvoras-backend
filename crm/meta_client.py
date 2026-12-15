@@ -220,6 +220,17 @@ def fetch_ad_accounts(user_token: str) -> list[dict]:
     return data.get('data') or []
 
 
+def fetch_ad_account_pixels(ad_account_id: str, user_token: str) -> list[dict]:
+    """Fetch Meta Datasets / Pixels attached to an Ad Account."""
+    acct = ad_account_id if ad_account_id.startswith('act_') else f'act_{ad_account_id}'
+    data = _graph_request(
+        'GET',
+        f'/{acct}/adspixels',
+        params={'fields': 'id,name,last_fired_time', 'limit': 100, 'access_token': user_token},
+    )
+    return data.get('data') or []
+
+
 def subscribe_page_leadgen(page_id: str, page_token: str) -> dict:
     """Subscribe a Facebook Page to this app's leadgen webhook field."""
     return _graph_request(

@@ -502,6 +502,7 @@ class EWayBill(models.Model):
     ]
     STATUS_CHOICES = [
         ('draft', 'Draft'),
+        ('submitting', 'Submitting'),
         ('generated', 'Generated'),
         ('cancelled', 'Cancelled'),
         ('expired', 'Expired'),
@@ -542,6 +543,10 @@ class EWayBill(models.Model):
     cancelled_at = models.DateTimeField(null=True, blank=True)
     cancel_reason = models.CharField(max_length=255, blank=True, default='')
 
+    from_pincode = models.CharField(max_length=10, blank=True, default='')
+    to_pincode = models.CharField(max_length=10, blank=True, default='')
+    last_error = models.TextField(blank=True, default='')
+
     status = models.CharField(max_length=20, default='draft', choices=STATUS_CHOICES, db_index=True)
     raw_response = models.JSONField(default=dict, blank=True)
 
@@ -553,7 +558,25 @@ class EWayBill(models.Model):
         ordering = ['-created_at']
         indexes = [
             models.Index(fields=['created_by', 'is_demo', 'status']),
+            models.Index(fields=['created_by', 'status', '-created_at', '-id']),
             models.Index(fields=['created_by', 'idempotency_key']),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=['invoice'],
+                condition=models.Q(invoice__isnull=False, status__in=['draft', 'submitting', 'generated']),
+                name='uniq_active_ewb_per_invoice',
+            ),
+            models.UniqueConstraint(
+                fields=['delivery_challan'],
+                condition=models.Q(delivery_challan__isnull=False, status__in=['draft', 'submitting', 'generated']),
+                name='uniq_active_ewb_per_challan',
+            ),
+            models.UniqueConstraint(
+                fields=['stock_transfer'],
+                condition=models.Q(stock_transfer__isnull=False, status__in=['draft', 'submitting', 'generated']),
+                name='uniq_active_ewb_per_transfer',
+            ),
         ]
 
     @property
@@ -575,6 +598,7 @@ class EInvoice(models.Model):
 
     STATUS_CHOICES = [
         ('pending', 'Pending'),
+        ('submitting', 'Submitting'),
         ('generated', 'Generated'),
         ('cancelled', 'Cancelled'),
         ('failed', 'Failed'),
@@ -596,6 +620,7 @@ class EInvoice(models.Model):
 
     cancelled_at = models.DateTimeField(null=True, blank=True)
     cancel_reason = models.CharField(max_length=255, blank=True, default='')
+    last_error = models.TextField(blank=True, default='')
 
     status = models.CharField(max_length=20, default='pending', choices=STATUS_CHOICES, db_index=True)
 
@@ -608,6 +633,13 @@ class EInvoice(models.Model):
         indexes = [
             models.Index(fields=['created_by', 'is_demo', 'status']),
             models.Index(fields=['created_by', 'idempotency_key']),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=['invoice'],
+                condition=models.Q(status__in=['pending', 'submitting', 'generated']),
+                name='uniq_active_einvoice_per_invoice',
+            ),
         ]
 
     def __str__(self):

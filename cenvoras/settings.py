@@ -422,29 +422,28 @@ GOOGLE_CLIENT_ID = os.environ.get('GOOGLE_CLIENT_ID', '').strip('"').strip("'")
 # GSTN offline tool AT/ATADJ sheets (CSV export provided).
 GSTR1_ADVANCE_ADJ_JSON_KEY = os.environ.get('GSTR1_ADVANCE_ADJ_JSON_KEY', 'txpd')
 
-# PeriOne GST / e-Way Bill / e-Invoice Integration Settings (secrets via env only)
-PERIONE_SANDBOX_BASE_URL = os.environ.get('PERIONE_SANDBOX_BASE_URL', 'https://staging.perione.in')
-PERIONE_LIVE_BASE_URL = os.environ.get('PERIONE_LIVE_BASE_URL', 'https://api.perione.in')
-PERIONE_REQUEST_TIMEOUT = int(os.environ.get('PERIONE_REQUEST_TIMEOUT', 15))
+# PeriOne GST / e-Way Bill / e-Invoice Unified Config (swap values only when moving Sandbox -> Live)
+PERIONE_MODE = os.environ.get('PERIONE_MODE', 'sandbox').strip().lower()  # 'sandbox' | 'live'
+PERIONE_BASE_URL = os.environ.get('PERIONE_BASE_URL', 'https://staging.perione.in').rstrip('/')
+PERIONE_EMAIL = os.environ.get('PERIONE_EMAIL', '')
+PERIONE_CONNECT_TIMEOUT = float(os.environ.get('PERIONE_CONNECT_TIMEOUT', 3.0))
+PERIONE_READ_TIMEOUT = float(os.environ.get('PERIONE_READ_TIMEOUT', os.environ.get('PERIONE_REQUEST_TIMEOUT', 12.0)))
 PERIONE_TOKEN_CACHE_TTL = int(os.environ.get('PERIONE_TOKEN_CACHE_TTL', 3300))
+PERIONE_IP_ADDRESS = os.environ.get('PERIONE_IP_ADDRESS', '0.0.0.0')
 
-PERIONE_DEFAULT_MODE = os.environ.get('PERIONE_DEFAULT_MODE', 'sandbox')  # 'sandbox' | 'live'
-PERIONE_SANDBOX_EMAIL = os.environ.get('PERIONE_SANDBOX_EMAIL', '')
-PERIONE_EWAY_SANDBOX_CLIENT_ID = os.environ.get('PERIONE_EWAY_SANDBOX_CLIENT_ID', '')
-PERIONE_EWAY_SANDBOX_CLIENT_SECRET = os.environ.get('PERIONE_EWAY_SANDBOX_CLIENT_SECRET', '')
-PERIONE_EINV_SANDBOX_CLIENT_ID = os.environ.get('PERIONE_EINV_SANDBOX_CLIENT_ID', '')
-PERIONE_EINV_SANDBOX_CLIENT_SECRET = os.environ.get('PERIONE_EINV_SANDBOX_CLIENT_SECRET', '')
-PERIONE_SANDBOX_USERNAME = os.environ.get('PERIONE_SANDBOX_USERNAME', '')
-PERIONE_SANDBOX_PASSWORD = os.environ.get('PERIONE_SANDBOX_PASSWORD', '')
-PERIONE_SANDBOX_GSTIN = os.environ.get('PERIONE_SANDBOX_GSTIN', '29AARFB4347G000')
-PERIONE_SANDBOX_IP_ADDRESS = os.environ.get('PERIONE_SANDBOX_IP_ADDRESS', '0.0.0.0')
+PERIONE_EWAY_CLIENT_ID = os.environ.get('PERIONE_EWAY_CLIENT_ID', '')
+PERIONE_EWAY_CLIENT_SECRET = os.environ.get('PERIONE_EWAY_CLIENT_SECRET', '')
+PERIONE_EINV_CLIENT_ID = os.environ.get('PERIONE_EINV_CLIENT_ID', '')
+PERIONE_EINV_CLIENT_SECRET = os.environ.get('PERIONE_EINV_CLIENT_SECRET', '')
 
-# Optional Live Master Keys (Enterprise tenants may override via TenantPeriOneConfig BYOK)
-PERIONE_LIVE_EMAIL = os.environ.get('PERIONE_LIVE_EMAIL', '')
-PERIONE_EWAY_LIVE_CLIENT_ID = os.environ.get('PERIONE_EWAY_LIVE_CLIENT_ID', '')
-PERIONE_EWAY_LIVE_CLIENT_SECRET = os.environ.get('PERIONE_EWAY_LIVE_CLIENT_SECRET', '')
-PERIONE_EINV_LIVE_CLIENT_ID = os.environ.get('PERIONE_EINV_LIVE_CLIENT_ID', '')
-PERIONE_EINV_LIVE_CLIENT_SECRET = os.environ.get('PERIONE_EINV_LIVE_CLIENT_SECRET', '')
+# Platform default NIC API user (used in sandbox; live tenants connect their own via Settings)
+PERIONE_DEFAULT_USERNAME = os.environ.get('PERIONE_DEFAULT_USERNAME', '')
+PERIONE_DEFAULT_PASSWORD = os.environ.get('PERIONE_DEFAULT_PASSWORD', '')
+PERIONE_DEFAULT_GSTIN = os.environ.get('PERIONE_DEFAULT_GSTIN', '')
+
+# Circuit Breaker & Resilience settings
+PERIONE_CB_FAILURE_THRESHOLD = int(os.environ.get('PERIONE_CB_FAILURE_THRESHOLD', 5))
+PERIONE_CB_RECOVERY_SECONDS = int(os.environ.get('PERIONE_CB_RECOVERY_SECONDS', 30))
 
 GSTR1_ADVANCES_JSON_ENABLED = os.environ.get('GSTR1_ADVANCES_JSON_ENABLED', 'False').lower() in ('1', 'true', 'yes', 'on')
 GSTR1_NIL_JSON_ENABLED = os.environ.get('GSTR1_NIL_JSON_ENABLED', 'False').lower() in ('1', 'true', 'yes', 'on')

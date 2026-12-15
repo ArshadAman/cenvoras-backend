@@ -62,6 +62,7 @@ class User(AbstractUser):
     gem_id = models.CharField(max_length=50, blank=True, null=True, help_text="GEM ID (optional)")
     dl_number = models.CharField(max_length=50, blank=True, null=True, help_text="DL number (optional)")
     business_address = models.TextField(blank=True, null=True, help_text="Complete business address for invoices")
+    pincode = models.CharField(max_length=10, blank=True, default='', help_text="6-digit Indian pincode for e-Way Bill / e-Invoice")
 
     # Bank & Payment fields
     bank_name = models.CharField(max_length=100, blank=True, null=True, help_text="Bank name for invoice payments")

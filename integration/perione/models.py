@@ -33,6 +33,12 @@ class TenantPeriOneConfig(models.Model):
     _byok_einv_client_id = models.TextField(blank=True, default='', db_column='byok_einv_client_id')
     _byok_einv_client_secret = models.TextField(blank=True, default='', db_column='byok_einv_client_secret')
 
+    # Feature toggles & compliance rules (Odoo/Zoho-style settings)
+    ewaybill_enabled = models.BooleanField(default=True)
+    einvoice_enabled = models.BooleanField(default=True)
+    auto_generate_on_confirm = models.BooleanField(default=False)
+    ewb_threshold = models.DecimalField(max_digits=12, decimal_places=2, default=50000)
+
     # Quota & metering
     monthly_quota = models.PositiveIntegerField(default=500)
     used_credits = models.PositiveIntegerField(default=0)

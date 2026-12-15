@@ -1,9 +1,17 @@
-"""Business logic for e-Way Bill, e-Way Challan, and e-Invoice with optimistic locking & zero N+1."""
+"""
+Two-Phase Odoo/Zoho-style e-Way Bill, e-Way Challan, and e-Invoice service.
+
+Critical backend design:
+- NEVER holds a Postgres transaction or row lock open during an external HTTP call.
+- Uses Two-Phase Claim (TX1 <= 5ms) -> Execute HTTP (outside DB TX) -> Finalize (TX2 <= 5ms).
+- Enforces strict pre-flight validation with zero hardcoded pincode/HSN fallbacks.
+- Supports combined 1-click IRN + e-Way Bill generation for B2B invoices >= threshold.
+"""
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any, Optional
 
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import F
 from django.utils import timezone
 
@@ -13,10 +21,15 @@ from inventory.models import StockTransfer
 
 from .client import PeriOneAPIError
 from .gateway import PeriOneGateway
+from .validators import PreFlightValidationError, validate_einvoice_payload, validate_eway_payload
 
 
 class OptimisticLockError(Exception):
     """Raised when a stale version is supplied on a concurrent update."""
+
+
+class ConflictError(Exception):
+    """Raised when a document already has an in-flight submission."""
 
 
 def _get_tenant(user):
@@ -35,34 +48,75 @@ def _parse_perione_dt(raw: Optional[str]) -> Optional[datetime]:
     return None
 
 
-def _state_code(val: Any, fallback: str = '29') -> int:
+def _state_code(val: Any) -> int:
     text = str(val or '').strip()
     if len(text) >= 2 and text[:2].isdigit():
         return int(text[:2])
-    return int(fallback)
+    return 0
+
+
+def _digits_only(val: Any) -> str:
+    return ''.join(ch for ch in str(val or '') if ch.isdigit())
+
+
+def _resolve_doc_kwargs(
+    *,
+    invoice_id: Optional[str] = None,
+    challan_id: Optional[str] = None,
+    transfer_id: Optional[str] = None,
+) -> tuple[str, str, dict[str, Any]]:
+    if sum(bool(x) for x in (invoice_id, challan_id, transfer_id)) != 1:
+        raise ValueError('Provide exactly one of invoice_id, challan_id, or transfer_id.')
+    if invoice_id:
+        return 'INV', str(invoice_id), {'invoice_id': invoice_id}
+    if challan_id:
+        return 'CHL', str(challan_id), {'delivery_challan_id': challan_id}
+    return 'TRF', str(transfer_id), {'stock_transfer_id': transfer_id}
+
+
+def _load_document(tenant, doc_kind: str, doc_id: str):
+    if doc_kind == 'INV':
+        return (
+            SalesInvoice.objects.select_related('customer')
+            .prefetch_related('items__product')
+            .get(pk=doc_id, created_by=tenant)
+        )
+    if doc_kind == 'CHL':
+        return (
+            DeliveryChallan.objects.select_related('customer')
+            .prefetch_related('items__product')
+            .get(pk=doc_id, created_by=tenant)
+        )
+    return (
+        StockTransfer.objects.select_related('source_warehouse', 'destination_warehouse', 'product')
+        .get(pk=doc_id, created_by=tenant)
+    )
 
 
 def _build_invoice_ewb_payload(invoice: SalesInvoice, tenant, transport: dict[str, Any], from_gstin: str) -> dict[str, Any]:
     customer = invoice.customer
-    from_state = _state_code(from_gstin[:2] if from_gstin else getattr(tenant, 'state', '29'))
-    to_gstin = (customer.gstin if customer and customer.gstin else 'URP').strip() or 'URP'
-    to_state = _state_code(to_gstin[:2] if to_gstin != 'URP' else invoice.place_of_supply, str(from_state))
-    items = list(invoice.items.all())
+    from_pin = str(transport.get('from_pincode') or getattr(tenant, 'pincode', '') or '').strip()
+    to_pin = str(transport.get('to_pincode') or getattr(customer, 'pincode', '') or '').strip()
+    from_state = _state_code(from_gstin[:2] if from_gstin else getattr(tenant, 'state', ''))
+    to_gstin = (customer.gstin if customer and customer.gstin else 'URP').strip().upper() or 'URP'
+    to_state = _state_code(to_gstin[:2] if to_gstin != 'URP' else invoice.place_of_supply) or from_state
+    is_inter = from_state != to_state
+
     item_list = []
     total_taxable = Decimal('0.00')
     total_tax = Decimal('0.00')
-    for it in items:
+    for it in invoice.items.all():
         tax = Decimal(str(getattr(it, 'tax', 0) or 0))
         amount = Decimal(str(getattr(it, 'amount', 0) or 0))
         taxable = max(Decimal('0.00'), amount - tax)
         total_taxable += taxable
         total_tax += tax
         rate = float(getattr(getattr(it, 'product', None), 'tax', 0) or 0)
-        is_inter = from_state != to_state
+        hsn = _digits_only(getattr(it, 'hsn_sac_code', '') or getattr(getattr(it, 'product', None), 'hsn_sac_code', ''))
         item_list.append({
             'productName': (getattr(getattr(it, 'product', None), 'name', '') or 'Item')[:100],
             'productDesc': (getattr(getattr(it, 'product', None), 'name', '') or 'Item')[:100],
-            'hsnCode': int(''.join(ch for ch in str(getattr(it, 'hsn_sac_code', '') or getattr(getattr(it, 'product', None), 'hsn_sac_code', '') or '1001') if ch.isdigit())[:8] or '1001'),
+            'hsnCode': hsn,
             'quantity': float(getattr(it, 'quantity', 1) or 1),
             'qtyUnit': str(getattr(it, 'unit', '') or 'NOS')[:10].upper(),
             'cgstRate': 0 if is_inter else round(rate / 2, 2),
@@ -72,7 +126,7 @@ def _build_invoice_ewb_payload(invoice: SalesInvoice, tenant, transport: dict[st
             'cessNonadvol': 0,
             'taxableAmount': float(taxable),
         })
-    is_inter = from_state != to_state
+
     return {
         'supplyType': 'O',
         'subSupplyType': str(transport.get('sub_supply_type') or '1'),
@@ -81,19 +135,19 @@ def _build_invoice_ewb_payload(invoice: SalesInvoice, tenant, transport: dict[st
         'docNo': invoice.invoice_number,
         'docDate': invoice.invoice_date.strftime('%d/%m/%Y'),
         'fromGstin': from_gstin,
-        'fromTrdName': (getattr(tenant, 'business_name', '') or getattr(tenant, 'username', 'Business'))[:100],
-        'fromAddr1': (getattr(tenant, 'business_address', '') or 'Main Road')[:100],
+        'fromTrdName': (getattr(tenant, 'business_name', '') or getattr(tenant, 'username', ''))[:100],
+        'fromAddr1': (getattr(tenant, 'business_address', '') or '')[:100],
         'fromAddr2': '',
-        'fromPlace': (getattr(tenant, 'state', '') or 'Bengaluru')[:50],
-        'fromPincode': int(transport.get('from_pincode') or 560001),
+        'fromPlace': (getattr(tenant, 'city', '') or getattr(tenant, 'state', '') or '')[:50],
+        'fromPincode': from_pin,
         'actFromStateCode': from_state,
         'fromStateCode': from_state,
         'toGstin': to_gstin,
-        'toTrdName': (invoice.customer_name or (customer.name if customer else 'Customer'))[:100],
-        'toAddr1': (customer.address if customer and customer.address else 'Customer Address')[:100],
+        'toTrdName': (invoice.customer_name or (customer.name if customer else ''))[:100],
+        'toAddr1': (customer.address if customer and customer.address else '')[:100],
         'toAddr2': '',
-        'toPlace': (invoice.place_of_supply or 'Destination')[:50],
-        'toPincode': int(transport.get('to_pincode') or 560001),
+        'toPlace': (invoice.place_of_supply or '')[:50],
+        'toPincode': to_pin,
         'actToStateCode': to_state,
         'toStateCode': to_state,
         'transactionType': 1,
@@ -105,58 +159,66 @@ def _build_invoice_ewb_payload(invoice: SalesInvoice, tenant, transport: dict[st
         'cessValue': 0,
         'cessNonAdvolValue': 0,
         'totInvValue': float(invoice.total_amount),
-        'transporterId': str(transport.get('transporter_id') or ''),
-        'transporterName': str(transport.get('transporter_name') or 'SELF'),
-        'transDocNo': str(transport.get('trans_doc_no') or ''),
+        'transporterId': str(transport.get('transporter_id') or '').strip().upper(),
+        'transporterName': str(transport.get('transporter_name') or '').strip(),
+        'transDocNo': str(transport.get('trans_doc_no') or '').strip(),
         'transMode': str(transport.get('trans_mode') or '1'),
-        'transDistance': int(transport.get('distance_km') or 10),
+        'transDistance': int(transport.get('distance_km') or 0),
         'transDocDate': str(transport.get('trans_doc_date') or invoice.invoice_date.strftime('%d/%m/%Y')),
-        'vehicleNo': str(transport.get('vehicle_no') or ''),
+        'vehicleNo': str(transport.get('vehicle_no') or transport.get('vehicle_number') or '').strip().upper().replace(' ', ''),
         'vehicleType': str(transport.get('vehicle_type') or 'R'),
-        'itemList': item_list or [{
-            'productName': 'Goods',
-            'productDesc': 'Goods',
-            'hsnCode': 1001,
-            'quantity': 1,
-            'qtyUnit': 'NOS',
-            'cgstRate': 9,
-            'sgstRate': 9,
-            'igstRate': 0,
-            'cessRate': 0,
-            'cessNonadvol': 0,
-            'taxableAmount': float(invoice.total_amount),
-        }],
+        'itemList': item_list,
     }
 
 
 def _build_challan_ewb_payload(challan: DeliveryChallan, tenant, transport: dict[str, Any], from_gstin: str) -> dict[str, Any]:
     customer = getattr(challan, 'customer', None)
-    from_state = _state_code(from_gstin[:2] if from_gstin else getattr(tenant, 'state', '29'))
-    to_gstin = (customer.gstin if customer and customer.gstin else 'URP').strip() or 'URP'
-    to_state = _state_code(to_gstin[:2] if to_gstin != 'URP' else from_state, str(from_state))
+    from_pin = str(transport.get('from_pincode') or getattr(tenant, 'pincode', '') or '').strip()
+    to_pin = str(transport.get('to_pincode') or getattr(customer, 'pincode', '') or '').strip()
+    from_state = _state_code(from_gstin[:2] if from_gstin else getattr(tenant, 'state', ''))
+    to_gstin = (customer.gstin if customer and customer.gstin else 'URP').strip().upper() or 'URP'
+    to_state = _state_code(to_gstin[:2] if to_gstin != 'URP' else getattr(challan, 'place_of_supply', '')) or from_state
     total_val = float(getattr(challan, 'total_amount', 0) or 0)
     doc_date = getattr(challan, 'date', None) or timezone.now().date()
+
+    item_list = []
+    for it in challan.items.all():
+        hsn = _digits_only(getattr(it, 'hsn_sac_code', '') or getattr(getattr(it, 'product', None), 'hsn_sac_code', ''))
+        item_list.append({
+            'productName': (getattr(getattr(it, 'product', None), 'name', '') or 'Goods')[:100],
+            'productDesc': (getattr(getattr(it, 'product', None), 'name', '') or 'Goods')[:100],
+            'hsnCode': hsn,
+            'quantity': float(getattr(it, 'quantity', 1) or 1),
+            'qtyUnit': str(getattr(it, 'unit', '') or 'NOS')[:10].upper(),
+            'cgstRate': 0,
+            'sgstRate': 0,
+            'igstRate': 0,
+            'cessRate': 0,
+            'cessNonadvol': 0,
+            'taxableAmount': float(getattr(it, 'amount', 0) or 0),
+        })
+
     return {
         'supplyType': 'O',
-        'subSupplyType': str(transport.get('sub_supply_type') or '4'),  # Job Work / Challan default
+        'subSupplyType': str(transport.get('sub_supply_type') or '4'),
         'subSupplyDesc': str(transport.get('sub_supply_desc') or 'Delivery Challan Movement'),
         'docType': 'CHL',
         'docNo': challan.challan_number,
         'docDate': doc_date.strftime('%d/%m/%Y'),
         'fromGstin': from_gstin,
-        'fromTrdName': (getattr(tenant, 'business_name', '') or getattr(tenant, 'username', 'Business'))[:100],
-        'fromAddr1': (getattr(tenant, 'business_address', '') or 'Warehouse Address')[:100],
+        'fromTrdName': (getattr(tenant, 'business_name', '') or getattr(tenant, 'username', ''))[:100],
+        'fromAddr1': (getattr(tenant, 'business_address', '') or '')[:100],
         'fromAddr2': '',
-        'fromPlace': (getattr(tenant, 'state', '') or 'Bengaluru')[:50],
-        'fromPincode': int(transport.get('from_pincode') or 560001),
+        'fromPlace': (getattr(tenant, 'city', '') or getattr(tenant, 'state', '') or '')[:50],
+        'fromPincode': from_pin,
         'actFromStateCode': from_state,
         'fromStateCode': from_state,
         'toGstin': to_gstin,
-        'toTrdName': (getattr(challan, 'customer_name', '') or (customer.name if customer else 'Consignee'))[:100],
-        'toAddr1': (getattr(customer, 'address', '') or 'Destination Address')[:100],
+        'toTrdName': (getattr(challan, 'customer_name', '') or (customer.name if customer else ''))[:100],
+        'toAddr1': (getattr(customer, 'address', '') or '')[:100],
         'toAddr2': '',
-        'toPlace': 'Destination',
-        'toPincode': int(transport.get('to_pincode') or 560001),
+        'toPlace': (getattr(challan, 'place_of_supply', '') or '')[:50],
+        'toPincode': to_pin,
         'actToStateCode': to_state,
         'toStateCode': to_state,
         'transactionType': 1,
@@ -168,74 +230,55 @@ def _build_challan_ewb_payload(challan: DeliveryChallan, tenant, transport: dict
         'cessValue': 0,
         'cessNonAdvolValue': 0,
         'totInvValue': total_val,
-        'transporterId': str(transport.get('transporter_id') or ''),
-        'transporterName': str(transport.get('transporter_name') or 'SELF'),
-        'transDocNo': str(transport.get('trans_doc_no') or ''),
+        'transporterId': str(transport.get('transporter_id') or '').strip().upper(),
+        'transporterName': str(transport.get('transporter_name') or '').strip(),
+        'transDocNo': str(transport.get('trans_doc_no') or '').strip(),
         'transMode': str(transport.get('trans_mode') or '1'),
-        'transDistance': int(transport.get('distance_km') or 10),
+        'transDistance': int(transport.get('distance_km') or 0),
         'transDocDate': str(transport.get('trans_doc_date') or doc_date.strftime('%d/%m/%Y')),
-        'vehicleNo': str(transport.get('vehicle_no') or ''),
+        'vehicleNo': str(transport.get('vehicle_no') or transport.get('vehicle_number') or getattr(challan, 'vehicle_number', '') or '').strip().upper().replace(' ', ''),
         'vehicleType': str(transport.get('vehicle_type') or 'R'),
-        'itemList': [
-            {
-                'productName': (getattr(getattr(it, 'product', None), 'name', '') or 'Goods')[:100],
-                'productDesc': (getattr(getattr(it, 'product', None), 'name', '') or 'Goods')[:100],
-                'hsnCode': 1001,
-                'quantity': float(getattr(it, 'quantity', 1) or 1),
-                'qtyUnit': str(getattr(it, 'unit', '') or 'NOS')[:10].upper(),
-                'cgstRate': 0,
-                'sgstRate': 0,
-                'igstRate': 0,
-                'cessRate': 0,
-                'cessNonadvol': 0,
-                'taxableAmount': float(getattr(it, 'amount', 0) or total_val),
-            }
-            for it in challan.items.all()
-        ] or [{
-            'productName': 'Challan Goods',
-            'productDesc': 'Challan Goods',
-            'hsnCode': 1001,
-            'quantity': 1,
-            'qtyUnit': 'NOS',
-            'cgstRate': 0,
-            'sgstRate': 0,
-            'igstRate': 0,
-            'cessRate': 0,
-            'cessNonadvol': 0,
-            'taxableAmount': total_val,
-        }],
+        'itemList': item_list,
     }
 
 
 def _build_transfer_ewb_payload(transfer: StockTransfer, tenant, transport: dict[str, Any], from_gstin: str) -> dict[str, Any]:
-    from_state = _state_code(from_gstin[:2] if from_gstin else '29')
+    src = getattr(transfer, 'source_warehouse', None)
+    dst = getattr(transfer, 'destination_warehouse', None)
+    from_pin = str(transport.get('from_pincode') or getattr(src, 'pincode', '') or getattr(tenant, 'pincode', '') or '').strip()
+    to_pin = str(transport.get('to_pincode') or getattr(dst, 'pincode', '') or '').strip()
+    from_state = _state_code(from_gstin[:2] if from_gstin else getattr(src, 'state', ''))
+    to_state = _state_code(getattr(dst, 'state', '')) or from_state
     doc_date = getattr(transfer, 'transfer_date', None) or timezone.now().date()
     if hasattr(doc_date, 'date'):
         doc_date = doc_date.date()
     total_val = float(getattr(transfer, 'total_value', 0) or 0)
+    prod = getattr(transfer, 'product', None)
+    hsn = _digits_only(getattr(prod, 'hsn_sac_code', ''))
+
     return {
         'supplyType': 'O',
-        'subSupplyType': '5',  # For Own Use / Branch Transfer
+        'subSupplyType': '5',
         'subSupplyDesc': 'Warehouse Stock Transfer',
         'docType': 'CHL',
         'docNo': str(getattr(transfer, 'transfer_number', '') or transfer.id)[:16],
         'docDate': doc_date.strftime('%d/%m/%Y'),
         'fromGstin': from_gstin,
-        'fromTrdName': (getattr(getattr(transfer, 'source_warehouse', None), 'name', '') or 'Source Warehouse')[:100],
-        'fromAddr1': (getattr(getattr(transfer, 'source_warehouse', None), 'address', '') or 'Source Address')[:100],
+        'fromTrdName': (getattr(src, 'name', '') or '')[:100],
+        'fromAddr1': (getattr(src, 'address', '') or '')[:100],
         'fromAddr2': '',
-        'fromPlace': 'Source',
-        'fromPincode': int(transport.get('from_pincode') or 560001),
+        'fromPlace': (getattr(src, 'state', '') or '')[:50],
+        'fromPincode': from_pin,
         'actFromStateCode': from_state,
         'fromStateCode': from_state,
         'toGstin': from_gstin,
-        'toTrdName': (getattr(getattr(transfer, 'destination_warehouse', None), 'name', '') or 'Destination Warehouse')[:100],
-        'toAddr1': (getattr(getattr(transfer, 'destination_warehouse', None), 'address', '') or 'Destination Address')[:100],
+        'toTrdName': (getattr(dst, 'name', '') or '')[:100],
+        'toAddr1': (getattr(dst, 'address', '') or '')[:100],
         'toAddr2': '',
-        'toPlace': 'Destination',
-        'toPincode': int(transport.get('to_pincode') or 560001),
-        'actToStateCode': from_state,
-        'toStateCode': from_state,
+        'toPlace': (getattr(dst, 'state', '') or '')[:50],
+        'toPincode': to_pin,
+        'actToStateCode': to_state,
+        'toStateCode': to_state,
         'transactionType': 1,
         'otherValue': 0,
         'totalValue': total_val,
@@ -245,20 +288,20 @@ def _build_transfer_ewb_payload(transfer: StockTransfer, tenant, transport: dict
         'cessValue': 0,
         'cessNonAdvolValue': 0,
         'totInvValue': total_val,
-        'transporterId': str(transport.get('transporter_id') or ''),
-        'transporterName': str(transport.get('transporter_name') or 'SELF'),
-        'transDocNo': str(transport.get('trans_doc_no') or ''),
+        'transporterId': str(transport.get('transporter_id') or '').strip().upper(),
+        'transporterName': str(transport.get('transporter_name') or '').strip(),
+        'transDocNo': str(transport.get('trans_doc_no') or '').strip(),
         'transMode': str(transport.get('trans_mode') or '1'),
-        'transDistance': int(transport.get('distance_km') or 15),
+        'transDistance': int(transport.get('distance_km') or 0),
         'transDocDate': str(transport.get('trans_doc_date') or doc_date.strftime('%d/%m/%Y')),
-        'vehicleNo': str(transport.get('vehicle_no') or ''),
+        'vehicleNo': str(transport.get('vehicle_no') or transport.get('vehicle_number') or '').strip().upper().replace(' ', ''),
         'vehicleType': str(transport.get('vehicle_type') or 'R'),
         'itemList': [{
-            'productName': (getattr(getattr(transfer, 'product', None), 'name', '') or 'Transferred Stock')[:100],
-            'productDesc': (getattr(getattr(transfer, 'product', None), 'name', '') or 'Transferred Stock')[:100],
-            'hsnCode': 1001,
+            'productName': (getattr(prod, 'name', '') or 'Transferred Stock')[:100],
+            'productDesc': (getattr(prod, 'name', '') or 'Transferred Stock')[:100],
+            'hsnCode': hsn,
             'quantity': float(getattr(transfer, 'quantity', 1) or 1),
-            'qtyUnit': 'NOS',
+            'qtyUnit': str(getattr(prod, 'unit', '') or 'NOS')[:10].upper(),
             'cgstRate': 0,
             'sgstRate': 0,
             'igstRate': 0,
@@ -267,6 +310,133 @@ def _build_transfer_ewb_payload(transfer: StockTransfer, tenant, transport: dict
             'taxableAmount': total_val,
         }],
     }
+
+
+def _build_einvoice_payload(invoice: SalesInvoice, tenant, creds_gstin: str) -> dict[str, Any]:
+    customer = invoice.customer
+    from_pin = _digits_only(getattr(tenant, 'pincode', ''))
+    to_pin = _digits_only(getattr(customer, 'pincode', ''))
+    from_state = _state_code(creds_gstin[:2])
+    to_gstin = (customer.gstin if customer and customer.gstin else '').strip().upper()
+    to_state = _state_code(to_gstin[:2] if to_gstin else invoice.place_of_supply) or from_state
+
+    return {
+        'Version': '1.1',
+        'TranDtls': {'TaxSch': 'GST', 'SupTyp': 'B2B', 'RegRev': 'N'},
+        'DocDtls': {
+            'Typ': 'INV',
+            'No': invoice.invoice_number,
+            'Dt': invoice.invoice_date.strftime('%d/%m/%Y'),
+        },
+        'SellerDtls': {
+            'Gstin': creds_gstin,
+            'LglNm': getattr(tenant, 'business_name', '') or tenant.username,
+            'Addr1': (getattr(tenant, 'business_address', '') or '')[:100],
+            'Loc': getattr(tenant, 'city', '') or getattr(tenant, 'state', '') or '',
+            'Pin': int(from_pin) if from_pin else 0,
+            'Stcd': f'{from_state:02d}' if from_state else '',
+        },
+        'BuyerDtls': {
+            'Gstin': to_gstin,
+            'LglNm': invoice.customer_name or (customer.name if customer else ''),
+            'Pos': f'{to_state:02d}' if to_state else '',
+            'Addr1': (customer.address if customer and customer.address else '')[:100],
+            'Loc': invoice.place_of_supply or '',
+            'Pin': int(to_pin) if to_pin else 0,
+            'Stcd': f'{to_state:02d}' if to_state else '',
+        },
+        'ValDtls': {'TotInvVal': float(invoice.total_amount)},
+        'ItemList': [
+            {
+                'SlNo': str(idx),
+                'PrdDesc': (it.product.name if it.product else 'Item')[:100],
+                'HsnCd': _digits_only(it.hsn_sac_code or (it.product.hsn_sac_code if it.product else '')),
+                'Qty': float(it.quantity),
+                'Unit': (it.unit or 'NOS')[:8],
+                'UnitPrice': float(it.price),
+                'TotAmt': float(it.amount),
+                'Discount': float(it.discount),
+                'AssAmt': float(it.amount - it.tax),
+                'GstRt': float(getattr(it.product, 'tax', 0) or 0),
+            }
+            for idx, it in enumerate(invoice.items.all(), 1)
+        ],
+    }
+
+
+def save_eway_bill_draft(
+    tenant,
+    *,
+    invoice_id: Optional[str] = None,
+    challan_id: Optional[str] = None,
+    transfer_id: Optional[str] = None,
+    data: Optional[dict[str, Any]] = None,
+    expected_version: Optional[int] = None,
+) -> EWayBill:
+    """Persist Draft Transport Details on a document before calling PeriOne/NIC."""
+    data = data or {}
+    doc_kind, doc_id, fk_kwargs = _resolve_doc_kwargs(
+        invoice_id=invoice_id, challan_id=challan_id, transfer_id=transfer_id
+    )
+    gw = PeriOneGateway(tenant)
+    cfg = gw.get_or_create_config()
+
+    with transaction.atomic():
+        # Verify tenant owns the source document (IDOR guard)
+        _load_document(tenant, doc_kind, doc_id)
+        existing = (
+            EWayBill.objects.select_for_update()
+            .filter(created_by=tenant, status__in=['draft', 'generated', 'submitting'], **fk_kwargs)
+            .first()
+        )
+        if existing:
+            if existing.status != 'draft':
+                raise ConflictError(f'Cannot edit draft transport details when status is "{existing.status}".')
+            if expected_version is not None and existing.version != int(expected_version):
+                raise OptimisticLockError('Draft E-Way Bill was modified by another user. Refresh and retry.')
+            updated = EWayBill.objects.filter(pk=existing.pk, version=existing.version).update(
+                vehicle_number=str(data.get('vehicle_no', existing.vehicle_number) or '').strip().upper(),
+                vehicle_type=str(data.get('vehicle_type', existing.vehicle_type) or 'R'),
+                trans_mode=str(data.get('trans_mode', existing.trans_mode) or '1'),
+                transporter_name=str(data.get('transporter_name', existing.transporter_name) or '').strip(),
+                transporter_id=str(data.get('transporter_id', existing.transporter_id) or '').strip().upper(),
+                trans_doc_no=str(data.get('trans_doc_no', existing.trans_doc_no) or '').strip(),
+                trans_doc_date=str(data.get('trans_doc_date', existing.trans_doc_date) or '').strip(),
+                distance_km=int(data.get('distance_km', existing.distance_km) or 0),
+                sub_supply_type=str(data.get('sub_supply_type', existing.sub_supply_type) or '1'),
+                from_pincode=str(data.get('from_pincode', existing.from_pincode) or '').strip(),
+                to_pincode=str(data.get('to_pincode', existing.to_pincode) or '').strip(),
+                version=F('version') + 1,
+                updated_at=timezone.now(),
+            )
+            if not updated:
+                raise OptimisticLockError('Concurrent modification detected on draft E-Way Bill.')
+            existing.refresh_from_db()
+            return existing
+
+        try:
+            return EWayBill.objects.create(
+                doc_type='INV' if doc_kind == 'INV' else 'CHL',
+                supply_type='O',
+                sub_supply_type=str(data.get('sub_supply_type') or ('4' if doc_kind == 'CHL' else '5' if doc_kind == 'TRF' else '1')),
+                vehicle_number=str(data.get('vehicle_no') or '').strip().upper(),
+                vehicle_type=str(data.get('vehicle_type') or 'R'),
+                trans_mode=str(data.get('trans_mode') or '1'),
+                transporter_name=str(data.get('transporter_name') or '').strip(),
+                transporter_id=str(data.get('transporter_id') or '').strip().upper(),
+                trans_doc_no=str(data.get('trans_doc_no') or '').strip(),
+                trans_doc_date=str(data.get('trans_doc_date') or '').strip(),
+                distance_km=int(data.get('distance_km') or 0),
+                from_pincode=str(data.get('from_pincode') or '').strip(),
+                to_pincode=str(data.get('to_pincode') or '').strip(),
+                is_demo=(cfg.mode != 'live'),
+                status='draft',
+                version=1,
+                created_by=tenant,
+                **fk_kwargs,
+            )
+        except IntegrityError as exc:
+            raise ConflictError('An active E-Way Bill draft already exists for this document.') from exc
 
 
 def generate_eway_bill_for_document(
@@ -277,122 +447,161 @@ def generate_eway_bill_for_document(
     transfer_id: Optional[str] = None,
     transport: Optional[dict[str, Any]] = None,
     idempotency_key: str = '',
+    request_id: str = '',
 ) -> tuple[EWayBill, bool]:
-    """Generate E-Way Bill / e-Way Challan atomically with idempotency & zero N+1."""
+    """Two-Phase Claim -> Execute HTTP (outside DB TX) -> Finalize."""
     transport = transport or {}
-    gw = PeriOneGateway(tenant)
+    doc_kind, doc_id, fk_kwargs = _resolve_doc_kwargs(
+        invoice_id=invoice_id, challan_id=challan_id, transfer_id=transfer_id
+    )
+    gw = PeriOneGateway(tenant, request_id=request_id)
     cfg = gw.get_or_create_config()
     creds = gw.resolve_credentials('eway', cfg)
     is_demo = cfg.mode != 'live'
-
-    if sum(bool(x) for x in (invoice_id, challan_id, transfer_id)) != 1:
-        raise ValueError('Provide exactly one of invoice_id, challan_id, or transfer_id.')
-
-    if invoice_id:
-        doc_kind, doc_id = 'INV', str(invoice_id)
-    elif challan_id:
-        doc_kind, doc_id = 'CHL', str(challan_id)
-    else:
-        doc_kind, doc_id = 'TRF', str(transfer_id)
-
     idem = idempotency_key or f'{tenant.id}:{doc_kind}:{doc_id}:gen_ewb'
 
+    # ── Phase 0: Load document & build/validate payload (read-only) ──
+    doc = _load_document(tenant, doc_kind, doc_id)
+    if doc_kind == 'INV':
+        payload = _build_invoice_ewb_payload(doc, tenant, transport, creds.gstin)
+        ref_model = 'SalesInvoice'
+    elif doc_kind == 'CHL':
+        payload = _build_challan_ewb_payload(doc, tenant, transport, creds.gstin)
+        ref_model = 'DeliveryChallan'
+    else:
+        payload = _build_transfer_ewb_payload(doc, tenant, transport, creds.gstin)
+        ref_model = 'StockTransfer'
+
+    validate_eway_payload(payload)
+
+    # ── Phase 1 (TX1 <= 5ms): Claim row atomically as 'submitting' ──
     with transaction.atomic():
-        existing = (
+        active = (
             EWayBill.objects.select_for_update()
-            .filter(created_by=tenant, idempotency_key=idem, status='generated')
+            .filter(created_by=tenant, status__in=['draft', 'submitting', 'generated'], **fk_kwargs)
             .first()
         )
-        if existing:
-            return existing, False
+        if active and active.status == 'generated':
+            return active, False
+        if active and active.status == 'submitting':
+            raise ConflictError('An E-Way Bill submission is already in progress for this document.')
 
-        invoice = challan = transfer = None
-        if invoice_id:
-            invoice = (
-                SalesInvoice.objects.select_related('customer')
-                .prefetch_related('items__product')
-                .get(pk=invoice_id, created_by=tenant)
+        if active and active.status == 'draft':
+            EWayBill.objects.filter(pk=active.pk).update(
+                status='submitting',
+                idempotency_key=idem,
+                vehicle_number=payload['vehicleNo'],
+                vehicle_type=payload['vehicleType'],
+                trans_mode=payload['transMode'],
+                transporter_name=payload['transporterName'],
+                transporter_id=payload['transporterId'],
+                trans_doc_no=payload['transDocNo'],
+                trans_doc_date=payload['transDocDate'],
+                distance_km=int(payload['transDistance'] or 0),
+                from_pincode=str(payload['fromPincode']),
+                to_pincode=str(payload['toPincode']),
+                is_demo=is_demo,
+                version=F('version') + 1,
+                updated_at=timezone.now(),
             )
-            payload = _build_invoice_ewb_payload(invoice, tenant, transport, creds.gstin)
-            ref_model, ref_id = 'SalesInvoice', invoice.id
-        elif challan_id:
-            challan = (
-                DeliveryChallan.objects.select_related('customer')
-                .prefetch_related('items__product')
-                .get(pk=challan_id, created_by=tenant)
-            )
-            payload = _build_challan_ewb_payload(challan, tenant, transport, creds.gstin)
-            ref_model, ref_id = 'DeliveryChallan', challan.id
+            ewb_id = active.pk
         else:
-            transfer = (
-                StockTransfer.objects.select_related('source_warehouse', 'destination_warehouse', 'product')
-                .get(pk=transfer_id, created_by=tenant)
-            )
-            payload = _build_transfer_ewb_payload(transfer, tenant, transport, creds.gstin)
-            ref_model, ref_id = 'StockTransfer', transfer.id
+            try:
+                created_row = EWayBill.objects.create(
+                    doc_type=payload['docType'],
+                    supply_type=payload['supplyType'],
+                    sub_supply_type=payload['subSupplyType'],
+                    vehicle_number=payload['vehicleNo'],
+                    vehicle_type=payload['vehicleType'],
+                    trans_mode=payload['transMode'],
+                    transporter_name=payload['transporterName'],
+                    transporter_id=payload['transporterId'],
+                    trans_doc_no=payload['transDocNo'],
+                    trans_doc_date=payload['transDocDate'],
+                    distance_km=int(payload['transDistance'] or 0),
+                    from_pincode=str(payload['fromPincode']),
+                    to_pincode=str(payload['toPincode']),
+                    is_demo=is_demo,
+                    idempotency_key=idem,
+                    status='submitting',
+                    version=1,
+                    created_by=tenant,
+                    **fk_kwargs,
+                )
+                ewb_id = created_row.pk
+            except IntegrityError as exc:
+                raise ConflictError('Another request already started generating an E-Way Bill for this document.') from exc
 
+    # ── Phase 2: External HTTP call (STRICTLY OUTSIDE any DB transaction!) ──
+    try:
         res = gw.generate_eway_bill(
             payload,
             idempotency_key=idem,
             reference_model=ref_model,
-            reference_id=ref_id,
+            reference_id=doc_id,
+            consume_credit=True,
+            config=cfg,
         )
-        ewb_no = str(res.get('ewayBillNo') or (res.get('data') or {}).get('ewayBillNo') or '')
-        gen_dt = _parse_perione_dt(res.get('ewayBillDate')) or timezone.now()
-        valid_dt = _parse_perione_dt(res.get('validUpto')) or (gen_dt + timedelta(days=1))
+    except PeriOneAPIError as exc:
+        # Leave in 'submitting' on timeout so reconciliation checks before retry; mark 'failed' on definite error
+        with transaction.atomic():
+            EWayBill.objects.filter(pk=ewb_id).update(
+                status='submitting' if exc.is_timeout else 'failed',
+                last_error=str(exc.message)[:1000],
+                version=F('version') + 1,
+                updated_at=timezone.now(),
+            )
+        raise
 
-        ewb = EWayBill.objects.create(
-            invoice=invoice,
-            delivery_challan=challan,
-            stock_transfer=transfer,
+    # ── Phase 3 (TX2 <= 5ms): Finalize 'generated' ──
+    ewb_no = str(res.get('ewayBillNo') or (res.get('data') or {}).get('ewayBillNo') or '')
+    gen_dt = _parse_perione_dt(res.get('ewayBillDate')) or timezone.now()
+    valid_dt = _parse_perione_dt(res.get('validUpto')) or (gen_dt + timedelta(days=1))
+
+    with transaction.atomic():
+        EWayBill.objects.filter(pk=ewb_id).update(
             eway_bill_number=ewb_no,
-            doc_type=payload['docType'],
-            supply_type=payload['supplyType'],
-            sub_supply_type=payload['subSupplyType'],
-            vehicle_number=payload['vehicleNo'],
-            vehicle_type=payload['vehicleType'],
-            trans_mode=payload['transMode'],
-            transporter_name=payload['transporterName'],
-            transporter_id=payload['transporterId'],
-            trans_doc_no=payload['transDocNo'],
-            trans_doc_date=payload['transDocDate'],
-            distance_km=int(payload['transDistance'] or 0),
-            is_demo=is_demo,
-            idempotency_key=idem,
-            version=1,
             generated_at=gen_dt,
             valid_until=valid_dt,
             status='generated',
+            last_error='',
             raw_response=res,
-            created_by=tenant,
+            version=F('version') + 1,
+            updated_at=timezone.now(),
         )
-        return ewb, True
+        ewb = EWayBill.objects.select_related('invoice', 'delivery_challan', 'stock_transfer').get(pk=ewb_id)
+    return ewb, True
 
 
-def update_eway_bill_part_b(tenant, ewb_id: str, data: dict[str, Any], expected_version: Optional[int] = None) -> EWayBill:
+def update_eway_bill_part_b(tenant, ewb_id: str, data: dict[str, Any], expected_version: Optional[int] = None, request_id: str = '') -> EWayBill:
+    # TX1: Read + optimistic lock check (no external call inside TX)
     with transaction.atomic():
         ewb = EWayBill.objects.select_for_update().get(pk=ewb_id, created_by=tenant)
         if expected_version is not None and ewb.version != int(expected_version):
             raise OptimisticLockError('E-Way Bill was modified by another request. Refresh and retry.')
         if ewb.status != 'generated':
             raise PeriOneAPIError(f'Cannot update Part-B when status is "{ewb.status}".', status_code=400)
-
+        snapshot_version = ewb.version
         payload = {
             'ewbNo': ewb.eway_bill_number,
-            'vehicleNo': data.get('vehicle_no', ewb.vehicle_number),
-            'fromPlace': data.get('from_place', 'Bengaluru'),
-            'fromState': int(data.get('from_state') or 29),
+            'vehicleNo': str(data.get('vehicle_no') or ewb.vehicle_number).strip().upper().replace(' ', ''),
+            'fromPlace': str(data.get('from_place') or getattr(tenant, 'city', '') or '').strip(),
+            'fromState': int(data.get('from_state') or _state_code(getattr(tenant, 'gstin', '')[:2]) or 29),
             'reasonCode': str(data.get('reason_code') or '1'),
-            'reasonRem': str(data.get('reason_rem') or 'Vehicle changed'),
-            'transDocNo': data.get('trans_doc_no', ewb.trans_doc_no),
-            'transDocDate': data.get('trans_doc_date', ewb.trans_doc_date),
+            'reasonRem': str(data.get('reason_rem') or 'Vehicle updated'),
+            'transDocNo': str(data.get('trans_doc_no', ewb.trans_doc_no) or '').strip(),
+            'transDocDate': str(data.get('trans_doc_date', ewb.trans_doc_date) or '').strip(),
             'transMode': str(data.get('trans_mode') or ewb.trans_mode or '1'),
         }
-        gw = PeriOneGateway(tenant)
-        res = gw.update_part_b(payload, reference_model='EWayBill', reference_id=ewb.id)
-        valid_dt = _parse_perione_dt(res.get('validUpto')) or ewb.valid_until
 
-        updated = EWayBill.objects.filter(pk=ewb.pk, version=ewb.version).update(
+    # Phase 2: External HTTP call outside DB TX
+    gw = PeriOneGateway(tenant, request_id=request_id)
+    res = gw.update_part_b(payload, reference_model='EWayBill', reference_id=ewb_id)
+    valid_dt = _parse_perione_dt(res.get('validUpto')) or ewb.valid_until
+
+    # TX2: Finalize with optimistic lock guard
+    with transaction.atomic():
+        updated = EWayBill.objects.filter(pk=ewb_id, created_by=tenant, version=snapshot_version).update(
             vehicle_number=payload['vehicleNo'],
             trans_mode=payload['transMode'],
             trans_doc_no=payload['transDocNo'],
@@ -404,38 +613,39 @@ def update_eway_bill_part_b(tenant, ewb_id: str, data: dict[str, Any], expected_
         )
         if not updated:
             raise OptimisticLockError('Concurrent modification detected while updating Part-B.')
-        ewb.refresh_from_db()
-        return ewb
+        return EWayBill.objects.select_related('invoice', 'delivery_challan', 'stock_transfer').get(pk=ewb_id)
 
 
-def extend_eway_bill_validity(tenant, ewb_id: str, data: dict[str, Any], expected_version: Optional[int] = None) -> EWayBill:
+def extend_eway_bill_validity(tenant, ewb_id: str, data: dict[str, Any], expected_version: Optional[int] = None, request_id: str = '') -> EWayBill:
     with transaction.atomic():
         ewb = EWayBill.objects.select_for_update().get(pk=ewb_id, created_by=tenant)
         if expected_version is not None and ewb.version != int(expected_version):
             raise OptimisticLockError('E-Way Bill was modified by another request. Refresh and retry.')
         if ewb.status != 'generated':
             raise PeriOneAPIError(f'Cannot extend validity when status is "{ewb.status}".', status_code=400)
-
+        snapshot_version = ewb.version
         payload = {
             'ewbNo': ewb.eway_bill_number,
-            'vehicleNo': data.get('vehicle_no', ewb.vehicle_number),
-            'fromPlace': data.get('from_place', 'Bengaluru'),
-            'fromStateCode': int(data.get('from_state') or 29),
-            'remainingDistance': int(data.get('remaining_distance') or 100),
-            'transDocNo': data.get('trans_doc_no', ewb.trans_doc_no),
-            'transDocDate': data.get('trans_doc_date', ewb.trans_doc_date),
+            'vehicleNo': str(data.get('vehicle_no') or ewb.vehicle_number).strip().upper().replace(' ', ''),
+            'fromPlace': str(data.get('from_place') or getattr(tenant, 'city', '') or '').strip(),
+            'fromStateCode': int(data.get('from_state') or _state_code(getattr(tenant, 'gstin', '')[:2]) or 29),
+            'remainingDistance': int(data.get('remaining_distance') or 0),
+            'transDocNo': str(data.get('trans_doc_no', ewb.trans_doc_no) or '').strip(),
+            'transDocDate': str(data.get('trans_doc_date', ewb.trans_doc_date) or '').strip(),
             'transMode': str(data.get('trans_mode') or ewb.trans_mode or '1'),
             'extnRsnCode': int(data.get('reason_code') or 1),
             'extnRemarks': str(data.get('remarks') or 'Transit delay'),
-            'fromPincode': int(data.get('from_pincode') or 560001),
+            'fromPincode': int(_digits_only(data.get('from_pincode') or ewb.from_pincode) or 0),
             'consignmentStatus': 'M',
             'transitType': '',
         }
-        gw = PeriOneGateway(tenant)
-        res = gw.extend_eway_validity(payload, reference_model='EWayBill', reference_id=ewb.id)
-        valid_dt = _parse_perione_dt(res.get('validUpto')) or (ewb.valid_until + timedelta(days=1) if ewb.valid_until else timezone.now() + timedelta(days=1))
 
-        updated = EWayBill.objects.filter(pk=ewb.pk, version=ewb.version).update(
+    gw = PeriOneGateway(tenant, request_id=request_id)
+    res = gw.extend_eway_validity(payload, reference_model='EWayBill', reference_id=ewb_id)
+    valid_dt = _parse_perione_dt(res.get('validUpto')) or ewb.valid_until
+
+    with transaction.atomic():
+        updated = EWayBill.objects.filter(pk=ewb_id, created_by=tenant, version=snapshot_version).update(
             valid_until=valid_dt,
             raw_response={**(ewb.raw_response or {}), 'last_extend': res},
             version=F('version') + 1,
@@ -443,27 +653,34 @@ def extend_eway_bill_validity(tenant, ewb_id: str, data: dict[str, Any], expecte
         )
         if not updated:
             raise OptimisticLockError('Concurrent modification detected while extending validity.')
-        ewb.refresh_from_db()
-        return ewb
+        return EWayBill.objects.select_related('invoice', 'delivery_challan', 'stock_transfer').get(pk=ewb_id)
 
 
-def cancel_eway_bill(tenant, ewb_id: str, data: dict[str, Any], expected_version: Optional[int] = None) -> EWayBill:
+def cancel_eway_bill(tenant, ewb_id: str, data: dict[str, Any], expected_version: Optional[int] = None, request_id: str = '') -> EWayBill:
     with transaction.atomic():
         ewb = EWayBill.objects.select_for_update().get(pk=ewb_id, created_by=tenant)
         if expected_version is not None and ewb.version != int(expected_version):
             raise OptimisticLockError('E-Way Bill was modified by another request. Refresh and retry.')
         if ewb.status == 'cancelled':
             return ewb
-
+        if ewb.status == 'draft':
+            EWayBill.objects.filter(pk=ewb.pk, version=ewb.version).update(
+                status='cancelled', cancelled_at=timezone.now(), cancel_reason='Draft discarded', version=F('version') + 1
+            )
+            ewb.refresh_from_db()
+            return ewb
+        snapshot_version = ewb.version
         payload = {
             'ewbNo': ewb.eway_bill_number,
             'cancelRsnCode': int(data.get('reason_code') or 2),
             'cancelRmrk': str(data.get('remarks') or 'Cancelled by user'),
         }
-        gw = PeriOneGateway(tenant)
-        res = gw.cancel_eway_bill(payload, reference_model='EWayBill', reference_id=ewb.id)
 
-        updated = EWayBill.objects.filter(pk=ewb.pk, version=ewb.version).update(
+    gw = PeriOneGateway(tenant, request_id=request_id)
+    res = gw.cancel_eway_bill(payload, reference_model='EWayBill', reference_id=ewb_id)
+
+    with transaction.atomic():
+        updated = EWayBill.objects.filter(pk=ewb_id, created_by=tenant, version=snapshot_version).update(
             status='cancelled',
             cancelled_at=timezone.now(),
             cancel_reason=payload['cancelRmrk'][:255],
@@ -473,216 +690,134 @@ def cancel_eway_bill(tenant, ewb_id: str, data: dict[str, Any], expected_version
         )
         if not updated:
             raise OptimisticLockError('Concurrent modification detected while cancelling E-Way Bill.')
-        ewb.refresh_from_db()
-        return ewb
+        return EWayBill.objects.select_related('invoice', 'delivery_challan', 'stock_transfer').get(pk=ewb_id)
 
 
-def generate_einvoice_for_invoice(tenant, invoice_id: str, idempotency_key: str = '') -> tuple[EInvoice, bool]:
+def generate_einvoice_for_invoice(tenant, invoice_id: str, idempotency_key: str = '', request_id: str = '') -> tuple[EInvoice, bool]:
     idem = idempotency_key or f'{tenant.id}:EINV:{invoice_id}:generate'
-    gw = PeriOneGateway(tenant)
+    gw = PeriOneGateway(tenant, request_id=request_id)
     cfg = gw.get_or_create_config()
     creds = gw.resolve_credentials('einvoice', cfg)
     is_demo = cfg.mode != 'live'
 
-    with transaction.atomic():
-        existing = (
-            EInvoice.objects.select_for_update()
-            .filter(created_by=tenant, idempotency_key=idem, status='generated')
-            .first()
-        )
-        if existing:
-            return existing, False
+    invoice = _load_document(tenant, 'INV', str(invoice_id))
+    payload = _build_einvoice_payload(invoice, tenant, creds.gstin)
+    validate_einvoice_payload(payload)
 
-        invoice = (
-            SalesInvoice.objects.select_related('customer')
-            .prefetch_related('items__product')
-            .get(pk=invoice_id, created_by=tenant)
+    # TX1: Claim
+    with transaction.atomic():
+        active = EInvoice.objects.select_for_update().filter(
+            created_by=tenant, invoice_id=invoice_id, status__in=['pending', 'submitting', 'generated']
+        ).first()
+        if active and active.status == 'generated':
+            return active, False
+        if active and active.status == 'submitting':
+            raise ConflictError('An e-Invoice submission is already in progress for this invoice.')
+        if active:
+            EInvoice.objects.filter(pk=active.pk).update(status='submitting', idempotency_key=idem, version=F('version') + 1)
+            einv_id = active.pk
+        else:
+            try:
+                created_row = EInvoice.objects.create(
+                    invoice=invoice, is_demo=is_demo, idempotency_key=idem, status='submitting', version=1, created_by=tenant
+                )
+                einv_id = created_row.pk
+            except IntegrityError as exc:
+                raise ConflictError('Another request already started generating an e-Invoice for this invoice.') from exc
+
+    # Phase 2: External HTTP outside DB TX
+    try:
+        res = gw.generate_einvoice(
+            payload, idempotency_key=idem, reference_model='SalesInvoice', reference_id=invoice.id, consume_credit=True, config=cfg
         )
-        payload = {
-            'Version': '1.1',
-            'TranDtls': {
-                'TaxSch': 'GST',
-                'SupTyp': 'B2B' if (invoice.customer and invoice.customer.gstin) else 'B2C',
-                'RegRev': 'N',
-            },
-            'DocDtls': {
-                'Typ': 'INV',
-                'No': invoice.invoice_number,
-                'Dt': invoice.invoice_date.strftime('%d/%m/%Y'),
-            },
-            'SellerDtls': {
-                'Gstin': creds.gstin,
-                'LglNm': getattr(tenant, 'business_name', '') or tenant.username,
-                'Addr1': (getattr(tenant, 'business_address', '') or 'Main Road')[:100],
-                'Loc': getattr(tenant, 'state', '') or 'Bengaluru',
-                'Pin': 560001,
-                'Stcd': str(_state_code(creds.gstin[:2])),
-            },
-            'BuyerDtls': {
-                'Gstin': (invoice.customer.gstin if invoice.customer and invoice.customer.gstin else 'URP'),
-                'LglNm': invoice.customer_name or 'Customer',
-                'Pos': str(_state_code(invoice.place_of_supply or creds.gstin[:2])),
-                'Addr1': (invoice.customer.address if invoice.customer and invoice.customer.address else 'Address')[:100],
-                'Loc': invoice.place_of_supply or 'Destination',
-                'Pin': 560001,
-                'Stcd': str(_state_code(invoice.place_of_supply or creds.gstin[:2])),
-            },
-            'ValDtls': {
-                'TotInvVal': float(invoice.total_amount),
-            },
-            'ItemList': [
-                {
-                    'SlNo': str(idx),
-                    'PrdDesc': (it.product.name if it.product else 'Item')[:100],
-                    'HsnCd': str(it.hsn_sac_code or (it.product.hsn_sac_code if it.product else '') or '1001'),
-                    'Qty': float(it.quantity),
-                    'Unit': (it.unit or 'NOS')[:8],
-                    'UnitPrice': float(it.price),
-                    'TotAmt': float(it.amount),
-                    'Discount': float(it.discount),
-                    'AssAmt': float(it.amount - it.tax),
-                    'GstRt': float(getattr(it.product, 'tax', 0) or 0),
-                }
-                for idx, it in enumerate(invoice.items.all(), 1)
-            ],
-        }
-        res = gw.generate_einvoice(payload, idempotency_key=idem, reference_model='SalesInvoice', reference_id=invoice.id)
-        data = res.get('data') or res.get('Data') or res
-        einv = EInvoice.objects.create(
-            invoice=invoice,
+    except PeriOneAPIError as exc:
+        with transaction.atomic():
+            EInvoice.objects.filter(pk=einv_id).update(
+                status='submitting' if exc.is_timeout else 'failed',
+                last_error=str(exc.message)[:1000],
+                version=F('version') + 1,
+                updated_at=timezone.now(),
+            )
+        raise
+
+    data = res.get('data') or res.get('Data') or res
+    with transaction.atomic():
+        EInvoice.objects.filter(pk=einv_id).update(
             irn=str(data.get('Irn') or data.get('irn') or ''),
             ack_number=str(data.get('AckNo') or data.get('ack_no') or ''),
             ack_date=_parse_perione_dt(data.get('AckDt')) or timezone.now(),
             signed_invoice=data.get('SignedInvoice') or payload,
             qr_code_data=str(data.get('SignedQRCode') or ''),
-            is_demo=is_demo,
-            idempotency_key=idem,
-            version=1,
             status='generated',
-            created_by=tenant,
+            last_error='',
+            version=F('version') + 1,
+            updated_at=timezone.now(),
         )
-        return einv, True
+        return EInvoice.objects.get(pk=einv_id), True
 
 
-def cancel_einvoice(tenant, einv_id: str, data: dict[str, Any], expected_version: Optional[int] = None) -> EInvoice:
+def generate_edi_for_invoice(
+    tenant,
+    invoice_id: str,
+    transport: Optional[dict[str, Any]] = None,
+    idempotency_key: str = '',
+    request_id: str = '',
+) -> dict[str, Any]:
+    """Odoo-style 1-click EDI: generates IRN (+ EWB if B2B >= threshold & transport filled) or direct EWB."""
+    transport = transport or {}
+    gw = PeriOneGateway(tenant, request_id=request_id)
+    cfg = gw.get_or_create_config()
+    invoice = _load_document(tenant, 'INV', str(invoice_id))
+    is_b2b = bool(invoice.customer and invoice.customer.gstin and len(invoice.customer.gstin.strip()) == 15)
+    above_threshold = Decimal(str(invoice.total_amount or 0)) >= Decimal(str(cfg.ewb_threshold or 50000))
+
+    einvoice_obj = None
+    ewb_obj = None
+    if is_b2b and cfg.einvoice_enabled:
+        einvoice_obj, _ = generate_einvoice_for_invoice(
+            tenant, invoice_id, idempotency_key=f'{idempotency_key}:einv' if idempotency_key else '', request_id=request_id
+        )
+
+    if cfg.ewaybill_enabled and (above_threshold or transport.get('force_ewb')):
+        ewb_obj, _ = generate_eway_bill_for_document(
+            tenant,
+            invoice_id=invoice_id,
+            transport=transport,
+            idempotency_key=f'{idempotency_key}:ewb' if idempotency_key else '',
+            request_id=request_id,
+        )
+
+    return {'einvoice': einvoice_obj, 'eway_bill': ewb_obj}
+
+
+def cancel_einvoice(tenant, einv_id: str, data: dict[str, Any], expected_version: Optional[int] = None, request_id: str = '') -> EInvoice:
     with transaction.atomic():
         einv = EInvoice.objects.select_for_update().get(pk=einv_id, created_by=tenant)
         if expected_version is not None and einv.version != int(expected_version):
             raise OptimisticLockError('e-Invoice was modified by another request. Refresh and retry.')
         if einv.status == 'cancelled':
             return einv
-        gw = PeriOneGateway(tenant)
-        gw.cancel_einvoice(
-            {
-                'Irn': einv.irn,
-                'CnlRsn': str(data.get('reason_code') or '1'),
-                'CnlRem': str(data.get('remarks') or 'Cancelled by user'),
-            },
-            reference_model='EInvoice',
-            reference_id=einv.id,
-        )
-        updated = EInvoice.objects.filter(pk=einv.pk, version=einv.version).update(
+        snapshot_version = einv.version
+        payload = {
+            'Irn': einv.irn,
+            'CnlRsn': str(data.get('reason_code') or '1'),
+            'CnlRem': str(data.get('remarks') or 'Cancelled by user'),
+        }
+
+    gw = PeriOneGateway(tenant, request_id=request_id)
+    gw.cancel_einvoice(payload, reference_model='EInvoice', reference_id=einv_id)
+
+    with transaction.atomic():
+        updated = EInvoice.objects.filter(pk=einv_id, created_by=tenant, version=snapshot_version).update(
             status='cancelled',
             cancelled_at=timezone.now(),
-            cancel_reason=str(data.get('remarks') or 'Cancelled by user')[:255],
+            cancel_reason=payload['CnlRem'][:255],
             version=F('version') + 1,
             updated_at=timezone.now(),
         )
         if not updated:
             raise OptimisticLockError('Concurrent modification detected while cancelling e-Invoice.')
-        einv.refresh_from_db()
-        return einv
-
-
-def run_sample_walkthrough(tenant) -> dict[str, Any]:
-    """1-click Sandbox Demo Mode walkthrough so users can test EWB without a ₹50k+ invoice."""
-    gw = PeriOneGateway(tenant)
-    cfg = gw.get_or_create_config()
-    creds = gw.resolve_credentials('eway', cfg)
-    sample_doc_no = f'DEMO-{timezone.now().strftime("%m%d%H%M%S")}'
-    payload = {
-        'supplyType': 'O',
-        'subSupplyType': '1',
-        'subSupplyDesc': 'Sandbox Training Walkthrough',
-        'docType': 'INV',
-        'docNo': sample_doc_no,
-        'docDate': timezone.now().strftime('%d/%m/%Y'),
-        'fromGstin': creds.gstin,
-        'fromTrdName': getattr(tenant, 'business_name', '') or 'Cenvora Demo Business',
-        'fromAddr1': 'MG Road Demo Plaza',
-        'fromAddr2': '',
-        'fromPlace': 'Bengaluru',
-        'fromPincode': 560001,
-        'actFromStateCode': 29,
-        'fromStateCode': 29,
-        'toGstin': '01AARFB4347G004',
-        'toTrdName': 'Sample Interstate Buyer',
-        'toAddr1': 'Residency Road',
-        'toAddr2': '',
-        'toPlace': 'Jammu',
-        'toPincode': 180001,
-        'actToStateCode': 1,
-        'toStateCode': 1,
-        'transactionType': 1,
-        'otherValue': 0,
-        'totalValue': 60000,
-        'cgstValue': 0,
-        'sgstValue': 0,
-        'igstValue': 10800,
-        'cessValue': 0,
-        'cessNonAdvolValue': 0,
-        'totInvValue': 70800,
-        'transporterId': creds.gstin,
-        'transporterName': 'SELF',
-        'transDocNo': '',
-        'transMode': '1',
-        'transDistance': 240,
-        'transDocDate': timezone.now().strftime('%d/%m/%Y'),
-        'vehicleNo': 'KA01AB1234',
-        'vehicleType': 'R',
-        'itemList': [{
-            'productName': 'Demo Electronic Assembly',
-            'productDesc': 'Sample item for Sandbox training',
-            'hsnCode': 8544,
-            'quantity': 10,
-            'qtyUnit': 'NOS',
-            'cgstRate': 0,
-            'sgstRate': 0,
-            'igstRate': 18,
-            'cessRate': 0,
-            'cessNonadvol': 0,
-            'taxableAmount': 60000,
-        }],
-    }
-    res = gw.generate_eway_bill(payload, reference_model='DemoWalkthrough', reference_id=sample_doc_no)
-    ewb_no = str(res.get('ewayBillNo') or '')
-    gen_dt = _parse_perione_dt(res.get('ewayBillDate')) or timezone.now()
-    valid_dt = _parse_perione_dt(res.get('validUpto')) or (gen_dt + timedelta(days=2))
-    ewb = EWayBill.objects.create(
-        eway_bill_number=ewb_no,
-        doc_type='INV',
-        supply_type='O',
-        sub_supply_type='1',
-        vehicle_number='KA01AB1234',
-        vehicle_type='R',
-        trans_mode='1',
-        transporter_name='SELF',
-        transporter_id=creds.gstin,
-        distance_km=240,
-        is_demo=True,
-        idempotency_key=f'{tenant.id}:DEMO:{sample_doc_no}',
-        version=1,
-        generated_at=gen_dt,
-        valid_until=valid_dt,
-        status='generated',
-        raw_response=res,
-        created_by=tenant,
-    )
-    return {
-        'ewb': ewb,
-        'simulated': bool((res.get('_meta') or {}).get('simulated')),
-        'sample_doc_no': sample_doc_no,
-    }
+        return EInvoice.objects.get(pk=einv_id)
 
 
 def clear_demo_records(tenant) -> dict[str, int]:

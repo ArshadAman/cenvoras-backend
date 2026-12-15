@@ -21,6 +21,7 @@ class Customer(models.Model):
     phone = models.CharField(max_length=20, blank=True, null=True)
     gstin = models.CharField(max_length=15, blank=True, null=True)
     address = models.TextField(blank=True, null=True)
+    pincode = models.CharField(max_length=10, blank=True, default='', help_text="6-digit Indian pincode for e-Way Bill / e-Invoice")
     
     # Financial Controls (Marg Parity)
     credit_limit = models.DecimalField(max_digits=12, decimal_places=2, default=0, help_text="Maximum allowed credit")
@@ -167,6 +168,7 @@ class Vendor(models.Model):
         help_text="Vendor PAN (for TDS 194C 1%/2% and Sec 206AA). Auto-filled from GSTIN when present.",
     )
     address = models.TextField(blank=True, null=True)
+    pincode = models.CharField(max_length=10, blank=True, default='', help_text="6-digit Indian pincode for e-Way Bill / e-Invoice")
     
     state = models.CharField(
         max_length=50, 

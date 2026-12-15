@@ -2,14 +2,21 @@
 import hashlib
 import logging
 import time
-import uuid
 from dataclasses import dataclass
-from datetime import datetime, timedelta
 from typing import Any, Optional
 
 import requests
 from django.conf import settings
 from django.core.cache import cache
+
+from .error_codes import map_nic_errors
+from .resilience import (
+    CircuitBreakerOpenError,
+    ServiceCircuitBreaker,
+    backoff_with_jitter,
+    scrub_secrets,
+    singleflight_lock,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -17,12 +24,33 @@ logger = logging.getLogger(__name__)
 class PeriOneAPIError(Exception):
     """Structured error raised on PeriOne API failure."""
 
-    def __init__(self, message: str, status_code: Optional[int] = None, error_codes: Any = None, raw: Any = None):
+    def __init__(
+        self,
+        message: str,
+        status_code: Optional[int] = None,
+        errors: Optional[list[dict[str, str]]] = None,
+        raw: Any = None,
+        retry_after: Optional[int] = None,
+        is_timeout: bool = False,
+    ):
         super().__init__(message)
         self.message = message
-        self.status_code = status_code
-        self.error_codes = error_codes
-        self.raw = raw
+        self.status_code = status_code or 502
+        self.errors = errors or [{'code': 'PERIONE_ERROR', 'field': '', 'message': message}]
+        self.raw = scrub_secrets(raw) if raw is not None else None
+        self.retry_after = retry_after
+        self.is_timeout = is_timeout
+
+
+class PeriOneConfigError(PeriOneAPIError):
+    """Raised when required PERIONE_* environment variables or tenant credentials are missing."""
+
+    def __init__(self, message: str):
+        super().__init__(
+            message,
+            status_code=503,
+            errors=[{'code': 'PERIONE_NOT_CONFIGURED', 'field': '', 'message': message}],
+        )
 
 
 @dataclass(frozen=True)
@@ -39,24 +67,60 @@ class PeriOneCredentials:
     ip_address: str = '0.0.0.0'
 
     @property
+    def missing_fields(self) -> list[str]:
+        required = {
+            'base_url': self.base_url,
+            'email': self.email,
+            'client_id': self.client_id,
+            'client_secret': self.client_secret,
+            'username': self.username,
+            'password': self.password,
+            'gstin': self.gstin,
+        }
+        return [name for name, val in required.items() if not str(val or '').strip()]
+
+    @property
     def is_configured(self) -> bool:
-        return bool(self.email and self.client_id and self.client_secret and self.username and self.password and self.gstin)
+        return not self.missing_fields
+
+    @property
+    def _fingerprint(self) -> str:
+        return hashlib.sha256(
+            f'{self.service}:{self.mode}:{self.base_url}:{self.client_id}:{self.gstin}:{self.username}'.encode('utf-8')
+        ).hexdigest()[:20]
 
     @property
     def token_cache_key(self) -> str:
-        fingerprint = hashlib.sha256(
-            f'{self.service}:{self.mode}:{self.client_id}:{self.gstin}:{self.username}'.encode('utf-8')
-        ).hexdigest()[:20]
-        return f'perione:auth_token:{fingerprint}'
+        return f'perione:auth_token:{self._fingerprint}'
+
+    @property
+    def token_lock_key(self) -> str:
+        return f'perione:token_lock:{self._fingerprint}'
 
 
 class PeriOneClient:
-    """Timeout-bounded, token-cached HTTP client for PeriOne APIs."""
+    """
+    Production HTTP client for PeriOne:
+    - Split connect/read timeouts
+    - Per-service Redis Circuit Breaker (bulkhead isolation)
+    - Singleflight lock on /authenticate token refresh
+    - Exponential backoff + jitter on safe GET requests ONLY
+    - Never blindly retries mutating POST calls on read timeout
+    """
 
-    def __init__(self, creds: PeriOneCredentials, timeout: Optional[int] = None):
+    def __init__(self, creds: PeriOneCredentials, request_id: str = ''):
+        if not creds.is_configured:
+            raise PeriOneConfigError(
+                f'PeriOne {creds.service} credentials missing: {", ".join(creds.missing_fields)}.'
+            )
         self.creds = creds
-        self.timeout = timeout or getattr(settings, 'PERIONE_REQUEST_TIMEOUT', 15)
-        self.token_ttl = getattr(settings, 'PERIONE_TOKEN_CACHE_TTL', 3300)
+        self.request_id = request_id
+        self.timeout = (
+            float(getattr(settings, 'PERIONE_CONNECT_TIMEOUT', 3.0)),
+            float(getattr(settings, 'PERIONE_READ_TIMEOUT', 12.0)),
+        )
+        self.token_ttl = int(getattr(settings, 'PERIONE_TOKEN_CACHE_TTL', 3300))
+        self.breaker = ServiceCircuitBreaker(creds.service)
 
     def _base_headers(self, include_auth_token: bool = False) -> dict[str, str]:
         headers = {
@@ -67,6 +131,8 @@ class PeriOneClient:
             'Accept': 'application/json',
             'Content-Type': 'application/json',
         }
+        if self.request_id:
+            headers['X-Request-Id'] = self.request_id
         if self.creds.service == 'einvoice':
             headers['username'] = self.creds.username
         if include_auth_token:
@@ -76,52 +142,56 @@ class PeriOneClient:
         return headers
 
     def get_auth_token(self, force_refresh: bool = False) -> str:
-        if not self.creds.is_configured:
-            return ''
         if not force_refresh:
             cached = cache.get(self.creds.token_cache_key)
             if cached:
                 return cached
 
-        if self.creds.service == 'eway':
-            url = f'{self.creds.base_url.rstrip("/")}/ewaybillapi/v1.03/authenticate'
-            params = {
-                'email': self.creds.email,
-                'username': self.creds.username,
-                'password': self.creds.password,
-            }
-            headers = {
-                'ip_address': self.creds.ip_address,
-                'client_id': self.creds.client_id,
-                'client_secret': self.creds.client_secret,
-                'gstin': self.creds.gstin,
-                'Accept': 'application/json',
-            }
-        else:
-            url = f'{self.creds.base_url.rstrip("/")}/einvoice/authenticate'
-            params = {'email': self.creds.email}
-            headers = {
-                'username': self.creds.username,
-                'password': self.creds.password,
-                'ip_address': self.creds.ip_address,
-                'client_id': self.creds.client_id,
-                'client_secret': self.creds.client_secret,
-                'gstin': self.creds.gstin,
-                'Accept': 'application/json',
-            }
+        with singleflight_lock(self.creds.token_lock_key, ttl_seconds=10, wait_timeout=3.0):
+            if not force_refresh:
+                cached = cache.get(self.creds.token_cache_key)
+                if cached:
+                    return cached
 
-        resp = self._do_request('GET', url, headers=headers, params=params, safe_retry=True)
-        data = self._parse_json(resp)
-        token = (
-            data.get('authToken')
-            or data.get('AuthToken')
-            or (data.get('data') or {}).get('AuthToken')
-            or (data.get('Data') or {}).get('AuthToken')
-            or ''
-        )
-        if token:
-            cache.set(self.creds.token_cache_key, token, timeout=self.token_ttl)
-        return token
+            if self.creds.service == 'eway':
+                url = f'{self.creds.base_url.rstrip("/")}/ewaybillapi/v1.03/authenticate'
+                params = {
+                    'email': self.creds.email,
+                    'username': self.creds.username,
+                    'password': self.creds.password,
+                }
+                headers = {
+                    'ip_address': self.creds.ip_address,
+                    'client_id': self.creds.client_id,
+                    'client_secret': self.creds.client_secret,
+                    'gstin': self.creds.gstin,
+                    'Accept': 'application/json',
+                }
+            else:
+                url = f'{self.creds.base_url.rstrip("/")}/einvoice/authenticate'
+                params = {'email': self.creds.email}
+                headers = {
+                    'username': self.creds.username,
+                    'password': self.creds.password,
+                    'ip_address': self.creds.ip_address,
+                    'client_id': self.creds.client_id,
+                    'client_secret': self.creds.client_secret,
+                    'gstin': self.creds.gstin,
+                    'Accept': 'application/json',
+                }
+
+            resp = self._do_request('GET', url, headers=headers, params=params, safe_retry=True)
+            data = self._parse_json(resp)
+            token = (
+                data.get('authToken')
+                or data.get('AuthToken')
+                or (data.get('data') or {}).get('AuthToken')
+                or (data.get('Data') or {}).get('AuthToken')
+                or ''
+            )
+            if token:
+                cache.set(self.creds.token_cache_key, token, timeout=self.token_ttl)
+            return token
 
     def _do_request(
         self,
@@ -132,7 +202,17 @@ class PeriOneClient:
         json_body: Optional[dict[str, Any]] = None,
         safe_retry: bool = False,
     ) -> requests.Response:
-        attempts = 2 if safe_retry else 1
+        try:
+            self.breaker.before_call()
+        except CircuitBreakerOpenError as exc:
+            raise PeriOneAPIError(
+                str(exc),
+                status_code=503,
+                errors=[{'code': 'CIRCUIT_OPEN', 'field': '', 'message': str(exc)}],
+                retry_after=exc.retry_after,
+            ) from exc
+
+        attempts = 3 if safe_retry else 1
         last_exc = None
         for attempt in range(attempts):
             try:
@@ -142,18 +222,40 @@ class PeriOneClient:
                     headers=headers,
                     params=params,
                     json=json_body,
-                    timeout=(min(5, self.timeout), self.timeout),
+                    timeout=self.timeout,
                 )
-                if resp.status_code >= 500 and safe_retry and attempt + 1 < attempts:
-                    time.sleep(0.4 * (attempt + 1))
-                    continue
+                if resp.status_code >= 500:
+                    self.breaker.record_failure()
+                    if safe_retry and attempt + 1 < attempts:
+                        time.sleep(backoff_with_jitter(attempt))
+                        continue
+                else:
+                    self.breaker.record_success()
                 return resp
-            except requests.RequestException as exc:
+            except requests.Timeout as exc:
+                self.breaker.record_failure()
                 last_exc = exc
                 if safe_retry and attempt + 1 < attempts:
-                    time.sleep(0.4 * (attempt + 1))
+                    time.sleep(backoff_with_jitter(attempt))
                     continue
-                raise PeriOneAPIError(f'PeriOne network error: {exc}', status_code=502) from exc
+                raise PeriOneAPIError(
+                    'PeriOne timed out while waiting for a response.',
+                    status_code=504,
+                    errors=[{'code': 'GATEWAY_TIMEOUT', 'field': '', 'message': 'Downstream NIC/PeriOne timed out. Verify document status before retrying.'}],
+                    is_timeout=True,
+                ) from exc
+            except requests.RequestException as exc:
+                self.breaker.record_failure()
+                last_exc = exc
+                if safe_retry and attempt + 1 < attempts:
+                    time.sleep(backoff_with_jitter(attempt))
+                    continue
+                raise PeriOneAPIError(
+                    'Could not reach PeriOne API.',
+                    status_code=502,
+                    errors=[{'code': 'NETWORK_ERROR', 'field': '', 'message': str(exc)}],
+                ) from exc
+
         raise PeriOneAPIError(f'PeriOne request failed: {last_exc}', status_code=502)
 
     @staticmethod
@@ -162,14 +264,27 @@ class PeriOneClient:
             data = resp.json()
         except ValueError:
             data = {'raw': resp.text[:500]}
+
         if resp.status_code >= 400:
-            msg = (
-                (data.get('error') or {}).get('message')
-                if isinstance(data.get('error'), dict)
-                else data.get('message') or data.get('status_desc') or f'HTTP {resp.status_code}'
+            mapped = map_nic_errors(data, default_message=f'PeriOne returned HTTP {resp.status_code}.')
+            raise PeriOneAPIError(
+                mapped[0]['message'],
+                status_code=resp.status_code,
+                errors=mapped,
+                raw=data,
             )
-            raise PeriOneAPIError(str(msg), status_code=resp.status_code, raw=data)
-        return data if isinstance(data, dict) else {'data': data}
+
+        if not isinstance(data, dict):
+            return {'data': data}
+
+        # NIC often returns HTTP 200 with status_cd='0' or Status=0 on business rejection
+        status_cd = data.get('status_cd')
+        status_flag = data.get('Status')
+        if str(status_cd) == '0' or status_flag == 0:
+            mapped = map_nic_errors(data, default_message='Rejected by NIC/PeriOne.')
+            raise PeriOneAPIError(mapped[0]['message'], status_code=422, errors=mapped, raw=data)
+
+        return data
 
     def request_eway(
         self,
@@ -181,7 +296,9 @@ class PeriOneClient:
         url = f'{self.creds.base_url.rstrip("/")}/ewaybillapi/v1.03/ewayapi/{endpoint.lstrip("/")}'
         query = {'email': self.creds.email, **(params or {})}
         headers = self._base_headers(include_auth_token=False)
-        resp = self._do_request(method, url, headers=headers, params=query, json_body=json_body, safe_retry=(method == 'GET'))
+        resp = self._do_request(
+            method, url, headers=headers, params=query, json_body=json_body, safe_retry=(method == 'GET')
+        )
         return self._parse_json(resp), resp.status_code
 
     def request_einvoice(
@@ -194,97 +311,7 @@ class PeriOneClient:
         url = f'{self.creds.base_url.rstrip("/")}/einvoice/type/{action_type}/version/V1_03'
         query = {'email': self.creds.email, **(params or {})}
         headers = self._base_headers(include_auth_token=True)
-        resp = self._do_request(method, url, headers=headers, params=query, json_body=json_body, safe_retry=(method == 'GET'))
+        resp = self._do_request(
+            method, url, headers=headers, params=query, json_body=json_body, safe_retry=(method == 'GET')
+        )
         return self._parse_json(resp), resp.status_code
-
-
-# ─── Simulated Sandbox Payloads (dev/test fallback when env vars unset) ─────
-
-def simulated_generate_eway_bill(payload: dict[str, Any]) -> dict[str, Any]:
-    now = datetime.now()
-    distance = int(payload.get('transDistance') or 100)
-    valid_days = max(1, (distance + 199) // 200)
-    seed = f'{payload.get("docNo", "")}:{now.strftime("%Y%m%d%H%M%S")}'
-    ewb_no = str(100000000000 + int(hashlib.sha256(seed.encode()).hexdigest()[:10], 16) % 899999999999)
-    return {
-        'status_cd': '1',
-        'ewayBillNo': ewb_no,
-        'ewayBillDate': now.strftime('%d/%m/%Y %I:%M:%S %p'),
-        'validUpto': (now + timedelta(days=valid_days)).strftime('%d/%m/%Y %I:%M:%S %p'),
-        'alert': 'SANDBOX DEMO — NOT VALID FOR TRANSIT',
-        'is_simulated': True,
-    }
-
-
-def simulated_update_part_b(payload: dict[str, Any]) -> dict[str, Any]:
-    now = datetime.now()
-    return {
-        'status_cd': '1',
-        'ewbNo': payload.get('ewbNo'),
-        'vehUpdDate': now.strftime('%d/%m/%Y %I:%M:%S %p'),
-        'validUpto': (now + timedelta(days=1)).strftime('%d/%m/%Y %I:%M:%S %p'),
-        'is_simulated': True,
-    }
-
-
-def simulated_cancel_eway_bill(payload: dict[str, Any]) -> dict[str, Any]:
-    return {
-        'status_cd': '1',
-        'ewayBillNo': payload.get('ewbNo'),
-        'cancelDate': datetime.now().strftime('%d/%m/%Y %I:%M:%S %p'),
-        'is_simulated': True,
-    }
-
-
-def simulated_extend_validity(payload: dict[str, Any]) -> dict[str, Any]:
-    return {
-        'status_cd': '1',
-        'ewbNo': payload.get('ewbNo'),
-        'validUpto': (datetime.now() + timedelta(days=2)).strftime('%d/%m/%Y %I:%M:%S %p'),
-        'is_simulated': True,
-    }
-
-
-def simulated_generate_einvoice(payload: dict[str, Any]) -> dict[str, Any]:
-    now = datetime.now()
-    irn = hashlib.sha256(f'{payload.get("DocDtls", {}).get("No", "")}:{uuid.uuid4()}'.encode()).hexdigest()
-    ack_no = str(112200000000000 + int(irn[:8], 16) % 99999999)
-    return {
-        'status_cd': '1',
-        'data': {
-            'AckNo': ack_no,
-            'AckDt': now.strftime('%Y-%m-%d %H:%M:%S'),
-            'Irn': irn,
-            'SignedInvoice': payload,
-            'SignedQRCode': f'DEMO-QR:{irn[:32]}',
-            'Status': 'ACT',
-        },
-        'is_simulated': True,
-    }
-
-
-def simulated_gstin_details(gstin: str) -> dict[str, Any]:
-    state_code = gstin[:2] if len(gstin) >= 2 else '29'
-    return {
-        'status_cd': '1',
-        'gstin': gstin,
-        'tradeName': f'Sandbox Demo Enterprise ({state_code})',
-        'legalName': f'Sandbox Demo Enterprise Pvt Ltd',
-        'status': 'Active',
-        'txpType': 'REG',
-        'stateCode': state_code,
-        'addrBnm': 'MG Road Demo Plaza',
-        'addrSt': 'Main Street',
-        'addrLoc': 'Bengaluru' if state_code == '29' else 'Demo City',
-        'addrPncd': 560001 if state_code == '29' else 110001,
-        'is_simulated': True,
-    }
-
-
-def simulated_hsn_details(hsn_code: str) -> dict[str, Any]:
-    return {
-        'status_cd': '1',
-        'hsnCode': str(hsn_code),
-        'desc': f'Demo Goods Description (HSN {hsn_code})',
-        'is_simulated': True,
-    }

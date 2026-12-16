@@ -253,6 +253,75 @@ class LeadCampaignViewSet(viewsets.ModelViewSet):
         response['Content-Disposition'] = 'attachment; filename="lead_import_template.xlsx"'
         return response
 
+    @action(detail=True, methods=['post'], url_path='fetch-meta-leads')
+    def fetch_meta_leads(self, request, pk=None):
+        """Trigger a safe, deduplicated Meta Instant Form lead fetch into this Lead Ops campaign."""
+        from crm.models import MetaAdConnection, MetaLeadFormMapping
+        from crm.tasks_meta import backfill_meta_form_leads_task
+        from hr.models import Employee
+
+        campaign = self.get_object()
+        if not (is_group_manager(request.user, campaign.group) or is_group_coordinator(request.user, campaign.group)):
+            return Response({'error': 'Only Manager or Coordinator can fetch Meta leads.'}, status=status.HTTP_403_FORBIDDEN)
+
+        tenant = get_active_tenant(request.user)
+        connection_id = request.data.get('connection_id')
+        form_id = str(request.data.get('form_id') or '').strip()
+        try:
+            days = max(1, min(int(request.data.get('days') or 30), 90))
+        except (TypeError, ValueError):
+            days = 30
+        assignment_mode = request.data.get('assignment_mode') or 'round_robin'
+        if assignment_mode not in ('round_robin', 'specific_rep', 'unassigned'):
+            return Response({'error': 'Invalid assignment_mode.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        conn_qs = MetaAdConnection.objects.filter(tenant=tenant, status='active')
+        conn = conn_qs.filter(id=connection_id).first() if connection_id else conn_qs.first()
+        if not conn:
+            return Response({'error': 'No active Meta Page connection found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        emp = None
+        assign_emp_id = request.data.get('assign_to_employee_id')
+        if assignment_mode == 'specific_rep' and assign_emp_id:
+            emp = Employee.objects.filter(id=assign_emp_id, tenant=tenant).first()
+            if not emp:
+                return Response({'error': 'Selected employee was not found.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        conn.target_type = 'lead_campaign'
+        conn.target_campaign = campaign
+        conn.assign_to_group = campaign.group
+        conn.assignment_mode = assignment_mode
+        conn.assign_to_employee = emp
+        conn.save(update_fields=['target_type', 'target_campaign', 'assign_to_group', 'assignment_mode', 'assign_to_employee', 'updated_at'])
+
+        if form_id:
+            MetaLeadFormMapping.objects.update_or_create(
+                connection=conn,
+                meta_form_id=form_id,
+                defaults={
+                    'tenant': tenant,
+                    'target_type': 'lead_campaign',
+                    'target_campaign': campaign,
+                    'assign_to_group': campaign.group,
+                    'assignment_mode': assignment_mode,
+                    'assign_to_employee': emp,
+                    'is_active': True,
+                },
+            )
+
+        backfill_meta_form_leads_task.delay(str(conn.id), days=days, form_id=form_id)
+        return Response(
+            {
+                'status': 'queued',
+                'campaign_id': str(campaign.id),
+                'connection_id': str(conn.id),
+                'form_id': form_id or None,
+                'days': days,
+                'assignment_mode': assignment_mode,
+            },
+            status=status.HTTP_202_ACCEPTED,
+        )
+
     @action(detail=True, methods=['post'], url_path='import-preview')
     def import_preview(self, request, pk=None):
         campaign = self.get_object()
@@ -651,6 +720,9 @@ class LeadViewSet(viewsets.ModelViewSet):
         outcome = self.request.query_params.get('outcome')
         if outcome:
             qs = qs.filter(latest_call_outcome=outcome)
+        source_filter = (self.request.query_params.get('source') or '').strip()
+        if source_filter:
+            qs = qs.filter(source=source_filter)
         search = (self.request.query_params.get('search') or '').strip()
         if search:
             qs = qs.filter(

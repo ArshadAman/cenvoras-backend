@@ -51,6 +51,8 @@ class MetaAdConnectionSerializer(serializers.ModelSerializer):
             'target_pipeline_name',
             'assign_to_group',
             'assign_to_group_name',
+            'assignment_mode',
+            'assign_to_employee',
             'dataset_pixel_id',
             'max_daily_budget',
             'status',

@@ -140,7 +140,7 @@ def process_meta_leadgen_event(self, event_id: str) -> dict:
         form_mapping = None
         if event.form_id:
             form_mapping = MetaLeadFormMapping.objects.select_related(
-                'target_campaign', 'target_pipeline', 'assign_to_group'
+                'target_campaign', 'target_pipeline', 'assign_to_group', 'assign_to_employee'
             ).filter(
                 connection=connection,
                 meta_form_id=event.form_id,
@@ -163,13 +163,29 @@ def process_meta_leadgen_event(self, event_id: str) -> dict:
             if (form_mapping and form_mapping.assign_to_group_id)
             else connection.assign_to_group
         )
+        eff_assignment_mode = (
+            form_mapping.assignment_mode
+            if (form_mapping and form_mapping.assignment_mode)
+            else connection.assignment_mode
+        ) or 'round_robin'
+        eff_employee = (
+            form_mapping.assign_to_employee
+            if (form_mapping and form_mapping.assign_to_employee_id)
+            else connection.assign_to_employee
+        )
 
         assigned_emp = None
-        if eff_group:
-            members = list(eff_group.members.filter(status='active').order_by('id'))
-            if members:
-                base_count = Lead.objects.filter(campaign=eff_campaign).count() if eff_campaign else 0
-                assigned_emp = members[(event.attempts + base_count) % len(members)]
+        if eff_assignment_mode == 'unassigned':
+            assigned_emp = None
+        elif eff_assignment_mode == 'specific_rep' and eff_employee:
+            assigned_emp = eff_employee
+        else:
+            group_for_rr = eff_group or (eff_campaign.group if eff_campaign else None)
+            if group_for_rr:
+                members = list(group_for_rr.members.filter(status='active').order_by('id'))
+                if members:
+                    base_count = Lead.objects.filter(campaign=eff_campaign).count() if eff_campaign else 0
+                    assigned_emp = members[(event.attempts + base_count) % len(members)]
 
         meta_context = {
             'source': 'meta_ads',
@@ -580,7 +596,7 @@ def sync_deal_stage_to_meta_task(
     retry_jitter=True,
     max_retries=3,
 )
-def backfill_meta_form_leads_task(self, connection_id: str, days: int = 30) -> dict:
+def backfill_meta_form_leads_task(self, connection_id: str, days: int = 30, form_id: str = '') -> dict:
     """Cursor-paginated historical lead backfill reusing MetaLeadWebhookEvent deduplication."""
     from crm.models import MetaAdConnection, MetaLeadWebhookEvent
 
@@ -594,6 +610,11 @@ def backfill_meta_form_leads_task(self, connection_id: str, days: int = 30) -> d
     except (MetaAPIError, ValueError) as exc:
         logger.warning('Backfill failed fetching forms for conn=%s: %s', conn.id, exc)
         return {'status': 'failed', 'error': str(exc)}
+
+    if form_id:
+        forms = [f for f in forms if str(f.get('id') or '') == str(form_id)]
+        if not forms:
+            forms = [{'id': str(form_id)}]
 
     since_ts = int((timezone.now() - timedelta(days=max(1, min(days, 90)))).timestamp())
     enqueued = 0

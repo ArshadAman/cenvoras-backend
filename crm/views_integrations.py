@@ -1290,9 +1290,22 @@ class MetaCampaignControlAPIView(APIView):
             user_token = decrypt_meta_token(conn.encrypted_user_token or conn.encrypted_page_token)
             if new_status:
                 update_campaign_or_adset(meta_campaign_id, user_token, status=new_status)
-                if managed and managed.meta_adset_id:
+                updated_adsets = set()
+                updated_ads = set()
+                if managed and isinstance(managed.adsets_tree, list):
+                    for aset in managed.adsets_tree:
+                        aset_id = aset.get('adset_id')
+                        if aset_id and aset_id not in updated_adsets:
+                            update_campaign_or_adset(aset_id, user_token, status=new_status)
+                            updated_adsets.add(aset_id)
+                        for ad_entry in aset.get('ads') or []:
+                            ad_id = ad_entry.get('ad_id')
+                            if ad_id and ad_id not in updated_ads:
+                                update_campaign_or_adset(ad_id, user_token, status=new_status)
+                                updated_ads.add(ad_id)
+                if managed and managed.meta_adset_id and managed.meta_adset_id not in updated_adsets:
                     update_campaign_or_adset(managed.meta_adset_id, user_token, status=new_status)
-                if managed and managed.meta_ad_id:
+                if managed and managed.meta_ad_id and managed.meta_ad_id not in updated_ads:
                     update_campaign_or_adset(managed.meta_ad_id, user_token, status=new_status)
             if budget_paise is not None and managed and managed.meta_adset_id:
                 update_campaign_or_adset(managed.meta_adset_id, user_token, daily_budget_paise=budget_paise)

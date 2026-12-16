@@ -12,6 +12,11 @@ class MetaAdConnection(models.Model):
         ('lead_campaign', 'Lead Campaign'),
         ('deal_pipeline', 'Deal Pipeline'),
     ]
+    ASSIGNMENT_MODE_CHOICES = [
+        ('round_robin', 'Round Robin Group'),
+        ('specific_rep', 'Specific Rep'),
+        ('unassigned', 'Unassigned'),
+    ]
     STATUS_CHOICES = [
         ('active', 'Active'),
         ('token_expired', 'Token Expired'),
@@ -64,6 +69,18 @@ class MetaAdConnection(models.Model):
     )
     assign_to_group = models.ForeignKey(
         'lead_ops.EmployeeGroup',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='meta_ad_connections',
+    )
+    assignment_mode = models.CharField(
+        max_length=20,
+        choices=ASSIGNMENT_MODE_CHOICES,
+        default='round_robin',
+    )
+    assign_to_employee = models.ForeignKey(
+        'hr.Employee',
         on_delete=models.SET_NULL,
         null=True,
         blank=True,
@@ -252,6 +269,18 @@ class MetaLeadFormMapping(models.Model):
     )
     assign_to_group = models.ForeignKey(
         'lead_ops.EmployeeGroup',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='meta_form_mappings',
+    )
+    assignment_mode = models.CharField(
+        max_length=20,
+        choices=MetaAdConnection.ASSIGNMENT_MODE_CHOICES,
+        default='round_robin',
+    )
+    assign_to_employee = models.ForeignKey(
+        'hr.Employee',
         on_delete=models.SET_NULL,
         null=True,
         blank=True,

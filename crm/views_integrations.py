@@ -33,6 +33,8 @@ from crm.meta_client import (
     fetch_ad_account_pixels,
     fetch_ad_accounts,
     fetch_ad_level_insights,
+    fetch_ad_sets,
+    fetch_ads,
     fetch_me,
     fetch_page_lead_forms,
     fetch_pages,
@@ -42,6 +44,7 @@ from crm.meta_client import (
     unsubscribe_page_leadgen,
     update_campaign_or_adset,
     upload_ad_image,
+    upload_ad_video,
     verify_webhook_signature,
 )
 from crm.meta_crypto import decrypt_meta_token, encrypt_meta_token
@@ -50,6 +53,8 @@ from crm.models import (
     Deal,
     MetaAdConnection,
     MetaAdInsightDaily,
+    MetaAdMediaAsset,
+    MetaAutomationRule,
     MetaConversionEvent,
     MetaCustomAudience,
     MetaLeadFormMapping,
@@ -60,6 +65,8 @@ from crm.models import (
 from crm.permissions import IsCRMManagerOrAdmin, IsCRMTenantMember
 from crm.serializers_integrations import (
     MetaAdConnectionSerializer,
+    MetaAdMediaAssetSerializer,
+    MetaAutomationRuleSerializer,
     MetaConnectAssetSerializer,
     MetaConversionEventSerializer,
     MetaCustomAudienceSerializer,
@@ -723,6 +730,259 @@ class MetaAdConnectionViewSet(viewsets.ModelViewSet):
         finally:
             cache.delete(lock_key)
 
+    @action(detail=True, methods=['get', 'post'], url_path='media')
+    def media(self, request, pk=None):
+        """List or upload reusable ad images (<=8MB) and videos (<=100MB)."""
+        conn = self.get_object()
+        tenant = get_active_tenant(request.user)
+        if request.method == 'GET':
+            assets = MetaAdMediaAsset.objects.filter(connection=conn, tenant=tenant)[:60]
+            return Response({'assets': MetaAdMediaAssetSerializer(assets, many=True).data})
+
+        if not conn.ad_account_id:
+            return Response({'detail': 'Ad Account is required to upload ad media.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        upload = request.FILES.get('file')
+        if not upload:
+            return Response({'detail': 'file is required.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        ctype = (upload.content_type or '').lower()
+        is_image = ctype in ('image/jpeg', 'image/png', 'image/webp')
+        is_video = ctype in ('video/mp4', 'video/quicktime')
+        if not is_image and not is_video:
+            return Response({'detail': 'Allowed formats: JPG, PNG, WEBP, MP4, MOV.'}, status=status.HTTP_400_BAD_REQUEST)
+        if is_image and upload.size > 8 * 1024 * 1024:
+            return Response({'detail': 'Image must be 8 MB or smaller.'}, status=status.HTTP_400_BAD_REQUEST)
+        if is_video and upload.size > 100 * 1024 * 1024:
+            return Response({'detail': 'Video must be 100 MB or smaller.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        raw_bytes = upload.read()
+        try:
+            user_token = decrypt_meta_token(conn.encrypted_user_token or conn.encrypted_page_token)
+            if is_image:
+                img_hash = upload_ad_image(conn.ad_account_id, user_token, raw_bytes, upload.name)
+                asset = MetaAdMediaAsset.objects.create(
+                    tenant=tenant,
+                    connection=conn,
+                    media_type='image',
+                    filename=upload.name[:255],
+                    mime_type=ctype,
+                    file_size=upload.size,
+                    meta_image_hash=img_hash,
+                )
+            else:
+                vid_id = upload_ad_video(conn.ad_account_id, user_token, raw_bytes, upload.name)
+                asset = MetaAdMediaAsset.objects.create(
+                    tenant=tenant,
+                    connection=conn,
+                    media_type='video',
+                    filename=upload.name[:255],
+                    mime_type=ctype,
+                    file_size=upload.size,
+                    meta_video_id=vid_id,
+                )
+            return Response(MetaAdMediaAssetSerializer(asset).data, status=status.HTTP_201_CREATED)
+        except (MetaAPIError, MetaCircuitOpenError, ValueError) as exc:
+            return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+    @action(detail=True, methods=['post'], url_path='launch-studio')
+    def launch_studio(self, request, pk=None):
+        """Atomic/compensated multi-Ad-Set + multi-Ad Campaign Studio launcher (CBO/ABO, Carousel/Video/Image)."""
+        from decimal import Decimal, InvalidOperation
+
+        conn = self.get_object()
+        tenant = get_active_tenant(request.user)
+        if not conn.ad_account_id:
+            return Response({'detail': 'No Meta Ad Account linked.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        idempotency_key = str(request.data.get('idempotency_key') or '').strip() or secrets.token_hex(16)
+        existing = MetaManagedCampaign.objects.filter(idempotency_key=idempotency_key, tenant=tenant).first()
+        if existing:
+            return Response(MetaManagedCampaignSerializer(existing).data, status=status.HTTP_200_OK)
+
+        lock_key = f'crm:meta:launch:{tenant.id}:{idempotency_key}'
+        if not cache.add(lock_key, 1, timeout=120):
+            return Response({'detail': 'Campaign launch already in progress.'}, status=status.HTTP_409_CONFLICT)
+
+        name = str(request.data.get('name') or '').strip()
+        goal = str(request.data.get('goal') or 'leads').strip().lower()
+        budget_mode = 'CBO' if str(request.data.get('budget_mode') or 'ABO').upper() == 'CBO' else 'ABO'
+        special_cats = request.data.get('special_ad_categories') or []
+        adsets_input = request.data.get('adsets') or []
+
+        if not name or not isinstance(adsets_input, list) or len(adsets_input) == 0:
+            cache.delete(lock_key)
+            return Response({'detail': 'Campaign name and at least 1 Ad Set are required.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            if budget_mode == 'CBO':
+                total_daily_budget = Decimal(str(request.data.get('daily_budget') or '0'))
+            else:
+                total_daily_budget = sum(Decimal(str(a.get('daily_budget') or '0')) for a in adsets_input)
+        except (InvalidOperation, ValueError):
+            cache.delete(lock_key)
+            return Response({'detail': 'Invalid daily budget value.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        if total_daily_budget <= 0 or total_daily_budget > conn.max_daily_budget:
+            cache.delete(lock_key)
+            return Response(
+                {'detail': f'Combined daily budget ₹{total_daily_budget} must be between ₹1 and your cap of ₹{conn.max_daily_budget}/day.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        objective_map = {
+            'leads': ('OUTCOME_LEADS', 'LEAD_GENERATION'),
+            'sales': ('OUTCOME_SALES', 'OFFSITE_CONVERSIONS'),
+            'traffic': ('OUTCOME_TRAFFIC', 'LINK_CLICKS'),
+            'whatsapp': ('OUTCOME_ENGAGEMENT', 'CONVERSATIONS'),
+            'awareness': ('OUTCOME_AWARENESS', 'REACH'),
+        }
+        objective, default_opt_goal = objective_map.get(goal, ('OUTCOME_LEADS', 'LEAD_GENERATION'))
+
+        meta_campaign_id = ''
+        created_tree = []
+        first_adset_id = ''
+        first_creative_id = ''
+        first_ad_id = ''
+
+        try:
+            user_token = decrypt_meta_token(conn.encrypted_user_token or conn.encrypted_page_token)
+            cmp_res = create_ad_campaign(
+                conn.ad_account_id,
+                user_token,
+                name,
+                objective=objective,
+                status='PAUSED',
+                special_ad_categories=special_cats,
+                daily_budget_paise=int(total_daily_budget * 100) if budget_mode == 'CBO' else None,
+            )
+            meta_campaign_id = str(cmp_res.get('id') or '')
+
+            for idx, aset in enumerate(adsets_input):
+                aset_name = str(aset.get('name') or f'{name} - Ad Set {idx + 1}')
+                aset_budget_paise = None
+                if budget_mode == 'ABO':
+                    aset_budget_paise = int(Decimal(str(aset.get('daily_budget') or '500')) * 100)
+
+                targeting = {
+                    'geo_locations': aset.get('geo_locations') or {'countries': ['IN']},
+                    'age_min': int(aset.get('age_min') or 18),
+                    'age_max': int(aset.get('age_max') or 65),
+                }
+                if aset.get('genders'):
+                    targeting['genders'] = aset['genders']
+                if aset.get('interests'):
+                    targeting['flexible_spec'] = [{'interests': aset['interests']}]
+                if aset.get('custom_audiences'):
+                    targeting['custom_audiences'] = [{'id': aid} for aid in aset['custom_audiences']]
+                if aset.get('excluded_custom_audiences'):
+                    targeting['excluded_custom_audiences'] = [{'id': aid} for aid in aset['excluded_custom_audiences']]
+                if aset.get('placements_mode') == 'manual':
+                    if aset.get('publisher_platforms'):
+                        targeting['publisher_platforms'] = aset['publisher_platforms']
+                    if aset.get('facebook_positions'):
+                        targeting['facebook_positions'] = aset['facebook_positions']
+                    if aset.get('instagram_positions'):
+                        targeting['instagram_positions'] = aset['instagram_positions']
+
+                bid_cap_paise = int(Decimal(str(aset['cost_cap'])) * 100) if aset.get('cost_cap') else None
+                aset_res = create_ad_set(
+                    conn.ad_account_id,
+                    user_token,
+                    meta_campaign_id,
+                    aset_name,
+                    aset_budget_paise,
+                    targeting,
+                    optimization_goal=aset.get('optimization_goal') or default_opt_goal,
+                    page_id=conn.page_id,
+                    pixel_id=conn.dataset_pixel_id if goal == 'sales' else None,
+                    custom_event_type=aset.get('custom_event_type') if goal == 'sales' else None,
+                    bid_amount_paise=bid_cap_paise,
+                    start_time=f"{aset['start_date']}T00:00:00+0530" if aset.get('start_date') else None,
+                    end_time=f"{aset['end_date']}T23:59:59+0530" if aset.get('end_date') else None,
+                    status='PAUSED',
+                )
+                aset_id = str(aset_res.get('id') or '')
+                if not first_adset_id:
+                    first_adset_id = aset_id
+
+                ad_entries = []
+                for ad_idx, ad_item in enumerate(aset.get('ads') or []):
+                    ad_name = str(ad_item.get('name') or f'{aset_name} - Ad {ad_idx + 1}')
+                    cr_res = create_ad_creative(
+                        conn.ad_account_id,
+                        user_token,
+                        conn.page_id,
+                        f'{ad_name} Creative',
+                        message=str(ad_item.get('message') or ''),
+                        headline=str(ad_item.get('headline') or name),
+                        cta_type=str(ad_item.get('cta_type') or 'GET_QUOTE'),
+                        image_hash=str(ad_item.get('image_hash') or ''),
+                        video_id=str(ad_item.get('video_id') or ''),
+                        carousel_cards=ad_item.get('carousel_cards') or None,
+                        link_url=str(ad_item.get('link_url') or 'https://cenvora.co.in'),
+                        lead_form_id=str(ad_item.get('lead_form_id') or ''),
+                    )
+                    cr_id = str(cr_res.get('id') or '')
+                    ad_res = create_ad(conn.ad_account_id, user_token, aset_id, cr_id, ad_name, status='PAUSED')
+                    ad_id = str(ad_res.get('id') or '')
+                    if not first_creative_id:
+                        first_creative_id = cr_id
+                    if not first_ad_id:
+                        first_ad_id = ad_id
+                    ad_entries.append({'ad_id': ad_id, 'creative_id': cr_id, 'name': ad_name})
+
+                created_tree.append({'adset_id': aset_id, 'name': aset_name, 'ads': ad_entries})
+
+            managed = MetaManagedCampaign.objects.create(
+                tenant=tenant,
+                connection=conn,
+                created_by=request.user,
+                idempotency_key=idempotency_key,
+                name=name,
+                goal=goal,
+                budget_mode=budget_mode,
+                special_ad_categories=special_cats,
+                adsets_tree=created_tree,
+                status='PAUSED',
+                daily_budget=total_daily_budget,
+                currency='INR',
+                meta_campaign_id=meta_campaign_id,
+                meta_adset_id=first_adset_id,
+                meta_creative_id=first_creative_id,
+                meta_ad_id=first_ad_id,
+            )
+            ActivityLog.objects.create(
+                tenant=tenant,
+                actor=request.user,
+                activity_type='system',
+                subject=f'Studio Launch ({budget_mode}, PAUSED): {name}',
+                body=f'{len(created_tree)} Ad Set(s), total budget ₹{total_daily_budget}/day · Campaign {meta_campaign_id}',
+            )
+            return Response(MetaManagedCampaignSerializer(managed).data, status=status.HTTP_201_CREATED)
+        except (MetaAPIError, MetaCircuitOpenError, ValueError) as exc:
+            if meta_campaign_id:
+                try:
+                    user_token = decrypt_meta_token(conn.encrypted_user_token or conn.encrypted_page_token)
+                    delete_meta_object(meta_campaign_id, user_token)
+                except Exception:
+                    pass
+            MetaManagedCampaign.objects.create(
+                tenant=tenant,
+                connection=conn,
+                created_by=request.user,
+                idempotency_key=idempotency_key,
+                name=name,
+                goal=goal,
+                budget_mode=budget_mode,
+                status='FAILED',
+                daily_budget=total_daily_budget,
+                error_message=str(exc),
+            )
+            return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        finally:
+            cache.delete(lock_key)
+
 
 class MetaWebhookAPIView(APIView):
     """Public Meta webhook receiver: GET hub.challenge verification, POST HMAC-verified fast ACK."""
@@ -838,6 +1098,17 @@ class MetaInsightsSummaryAPIView(APIView):
         cpl = round(total_spend / total_leads, 2) if total_leads > 0 else 0.0
         roas = round(won_rev / total_spend, 2) if total_spend > 0 else 0.0
 
+        from crm.models import AgencyPayment
+        collected_rev = float(
+            AgencyPayment.objects.filter(
+                tenant=tenant,
+                invoice__deal__source='meta_ads',
+                payment_date__gte=since,
+            ).aggregate(amt=Sum('amount'))['amt']
+            or 0
+        )
+        cash_roas = round(collected_rev / total_spend, 2) if total_spend > 0 else 0.0
+
         return Response({
             'days': days,
             'total_spend': round(total_spend, 2),
@@ -847,6 +1118,8 @@ class MetaInsightsSummaryAPIView(APIView):
             'cost_per_lead': cpl,
             'won_revenue': round(won_rev, 2),
             'roas': roas,
+            'collected_revenue': round(collected_rev, 2),
+            'cash_roas': cash_roas,
         })
 
 
@@ -1124,3 +1397,52 @@ class MetaTargetingSearchAPIView(APIView):
             return Response({'results': search_targeting(user_token, stype, q)})
         except (MetaAPIError, MetaCircuitOpenError, ValueError) as exc:
             return Response({'results': [], 'warning': str(exc)})
+
+
+class MetaAdSetListAPIView(APIView):
+    """Fetch live Ad Sets for the 3-tab Ads Manager Grid."""
+
+    permission_classes = [IsCRMTenantMember]
+
+    def get(self, request):
+        tenant = get_active_tenant(request.user)
+        conn = MetaAdConnection.objects.filter(tenant=tenant, status='active').exclude(ad_account_id='').first()
+        if not conn:
+            return Response({'adsets': [], 'ad_account_id': ''})
+        try:
+            user_token = decrypt_meta_token(conn.encrypted_user_token or conn.encrypted_page_token)
+            return Response({'adsets': fetch_ad_sets(conn.ad_account_id, user_token), 'ad_account_id': conn.ad_account_id})
+        except (MetaAPIError, MetaCircuitOpenError, ValueError) as exc:
+            return Response({'adsets': [], 'ad_account_id': conn.ad_account_id, 'warning': str(exc)})
+
+
+class MetaAdListAPIView(APIView):
+    """Fetch live Ads & Creatives for the 3-tab Ads Manager Grid."""
+
+    permission_classes = [IsCRMTenantMember]
+
+    def get(self, request):
+        tenant = get_active_tenant(request.user)
+        conn = MetaAdConnection.objects.filter(tenant=tenant, status='active').exclude(ad_account_id='').first()
+        if not conn:
+            return Response({'ads': [], 'ad_account_id': ''})
+        try:
+            user_token = decrypt_meta_token(conn.encrypted_user_token or conn.encrypted_page_token)
+            return Response({'ads': fetch_ads(conn.ad_account_id, user_token), 'ad_account_id': conn.ad_account_id})
+        except (MetaAPIError, MetaCircuitOpenError, ValueError) as exc:
+            return Response({'ads': [], 'ad_account_id': conn.ad_account_id, 'warning': str(exc)})
+
+
+class MetaAutomationRuleViewSet(viewsets.ModelViewSet):
+    """CRUD for Automated Spend-Protection & Scaling Rules."""
+
+    serializer_class = MetaAutomationRuleSerializer
+    permission_classes = [IsCRMManagerOrAdmin]
+
+    def get_queryset(self):
+        tenant = get_active_tenant(self.request.user)
+        return MetaAutomationRule.objects.filter(tenant=tenant).select_related('connection')
+
+    def perform_create(self, serializer):
+        tenant = get_active_tenant(self.request.user)
+        serializer.save(tenant=tenant)

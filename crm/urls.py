@@ -33,6 +33,9 @@ from crm.views_forms import (
 from crm.views_integrations import (
     MetaAdConnectionViewSet,
     MetaAdLevelInsightsAPIView,
+    MetaAdListAPIView,
+    MetaAdSetListAPIView,
+    MetaAutomationRuleViewSet,
     MetaCampaignControlAPIView,
     MetaCampaignDuplicateAPIView,
     MetaConversionEventViewSet,
@@ -76,6 +79,7 @@ router.register(r'integrations/meta/connections', MetaAdConnectionViewSet, basen
 router.register(r'integrations/meta/events', MetaWebhookEventViewSet, basename='crm-meta-events')
 router.register(r'integrations/meta/capi-events', MetaConversionEventViewSet, basename='crm-meta-capi-events')
 router.register(r'integrations/meta/audiences', MetaCustomAudienceViewSet, basename='crm-meta-audiences')
+router.register(r'integrations/meta/rules', MetaAutomationRuleViewSet, basename='crm-meta-rules')
 
 urlpatterns = [
     path('health/', crm_health, name='crm-health'),
@@ -99,6 +103,8 @@ urlpatterns = [
     path('integrations/meta/insights/campaigns/', MetaInsightsCampaignsAPIView.as_view(), name='crm-meta-insights-campaigns'),
     path('integrations/meta/insights/ads/', MetaAdLevelInsightsAPIView.as_view(), name='crm-meta-insights-ads'),
     path('integrations/meta/managed-campaigns/', MetaManagedCampaignListAPIView.as_view(), name='crm-meta-managed-campaigns'),
+    path('integrations/meta/adsets/', MetaAdSetListAPIView.as_view(), name='crm-meta-adsets'),
+    path('integrations/meta/ads/', MetaAdListAPIView.as_view(), name='crm-meta-ads'),
     path('integrations/meta/campaigns/<str:meta_campaign_id>/', MetaCampaignControlAPIView.as_view(), name='crm-meta-campaign-control'),
     path('integrations/meta/campaigns/<str:meta_campaign_id>/duplicate/', MetaCampaignDuplicateAPIView.as_view(), name='crm-meta-campaign-duplicate'),
     path('integrations/meta/targeting/search/', MetaTargetingSearchAPIView.as_view(), name='crm-meta-targeting-search'),

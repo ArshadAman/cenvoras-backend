@@ -253,6 +253,14 @@ class ConvertLeadAPIView(APIView):
                         is_deleted=False,
                     ).first()
 
+            meta_ads_ctx = None
+            if (lead.source == 'meta_ads') or (isinstance(lead.metadata, dict) and lead.metadata.get('source') == 'meta_ads'):
+                meta_ads_ctx = {
+                    k: v
+                    for k, v in (lead.metadata or {}).items()
+                    if k in ('source', 'page_id', 'leadgen_id', 'form_id', 'ad_id', 'ad_name', 'campaign_id', 'campaign_name')
+                }
+
             if not contact:
                 first_name, last_name = _split_name(lead.name)
                 contact = Contact.objects.create(
@@ -264,11 +272,21 @@ class ConvertLeadAPIView(APIView):
                     email=lead.email or '',
                     phone=lead.phone or '',
                     source=lead.source or 'lead_ops',
+                    custom_data={'meta_ads': meta_ads_ctx} if meta_ads_ctx else {},
                     owner=request.user,
                 )
-            elif account and not contact.account_id:
-                contact.account = account
-                contact.save(update_fields=['account', 'updated_at'])
+            else:
+                changed = []
+                if account and not contact.account_id:
+                    contact.account = account
+                    changed.append('account')
+                if meta_ads_ctx:
+                    cd = dict(contact.custom_data or {})
+                    cd['meta_ads'] = meta_ads_ctx
+                    contact.custom_data = cd
+                    changed.append('custom_data')
+                if changed:
+                    contact.save(update_fields=[*changed, 'updated_at'])
 
             deal = None
             if data.get('create_deal'):
@@ -298,6 +316,7 @@ class ConvertLeadAPIView(APIView):
                     value=data.get('deal_value') or 0,
                     owner=request.user,
                     source=lead.source or 'lead_ops',
+                    custom_data={'meta_ads': meta_ads_ctx} if meta_ads_ctx else {},
                 )
 
             ActivityLog.objects.create(

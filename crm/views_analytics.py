@@ -26,6 +26,48 @@ def _cutoff_for_range(range_key: str):
     return None
 
 
+def _build_meta_ads_roi(tenant, start_date):
+    from crm.models import AgencyPayment, Deal, MetaAdConnection, MetaAdInsightDaily
+
+    has_conn = MetaAdConnection.objects.filter(tenant=tenant, status='active').exists()
+    if not has_conn:
+        return {'has_connection': False}
+
+    since = start_date.date() if start_date else (timezone.now().date() - timedelta(days=30))
+    agg = MetaAdInsightDaily.objects.filter(tenant=tenant, date__gte=since).aggregate(
+        spend=Coalesce(Sum('spend'), Value(0, output_field=DecimalField())),
+        leads=Coalesce(Sum('leads_count'), Value(0)),
+    )
+    spend = float(agg['spend'] or 0)
+    leads = int(agg['leads'] or 0)
+    won_rev = float(
+        Deal.objects.filter(
+            tenant=tenant,
+            source='meta_ads',
+            stage__is_won=True,
+            updated_at__date__gte=since,
+        ).aggregate(rev=Coalesce(Sum('value'), Value(0, output_field=DecimalField())))['rev']
+        or 0
+    )
+    collected_rev = float(
+        AgencyPayment.objects.filter(
+            tenant=tenant,
+            invoice__deal__source='meta_ads',
+            payment_date__gte=since,
+        ).aggregate(amt=Coalesce(Sum('amount'), Value(0, output_field=DecimalField())))['amt']
+        or 0
+    )
+    return {
+        'has_connection': True,
+        'spend': round(spend, 2),
+        'leads': leads,
+        'won_revenue': round(won_rev, 2),
+        'pipeline_roas': round(won_rev / spend, 2) if spend > 0 else 0.0,
+        'collected_revenue': round(collected_rev, 2),
+        'cash_roas': round(collected_rev / spend, 2) if spend > 0 else 0.0,
+    }
+
+
 class CRMSmartDashboardAPIView(APIView):
     """Cached CRM Smart Dashboard mirroring ERP's smart_dashboard pattern."""
 
@@ -165,6 +207,7 @@ class CRMSmartDashboardAPIView(APIView):
                     'paid_total': float(inv_agg['paid_total']),
                     'outstanding_total': float(inv_agg['outstanding_total']),
                 },
+                'meta_ads_roi': _build_meta_ads_roi(tenant, start_date),
             }
 
         if refresh:

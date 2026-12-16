@@ -252,6 +252,23 @@ class AgencyInvoiceViewSet(viewsets.ModelViewSet):
                 account=invoice.account,
             )
 
+            is_meta_attributed = bool(
+                invoice.deal
+                and (
+                    invoice.deal.source == 'meta_ads'
+                    or (isinstance(invoice.deal.custom_data, dict) and invoice.deal.custom_data.get('meta_ads'))
+                )
+            )
+            if is_meta_attributed:
+                from crm.tasks_meta import sync_invoice_payment_to_meta_capi_task
+
+                _inv_id = str(invoice.id)
+                _amt = str(amount)
+                _pay_count = invoice.payments.count()
+                transaction.on_commit(
+                    lambda: sync_invoice_payment_to_meta_capi_task.delay(_inv_id, _amt, _pay_count)
+                )
+
         return Response(
             AgencyInvoiceSerializer(invoice, context={'request': request}).data,
             status=status.HTTP_200_OK,

@@ -32,4 +32,5 @@ from .models_integrations import (  # noqa: F401
     MetaCustomAudience,
     MetaLeadFormMapping,
     MetaLeadWebhookEvent,
+    MetaManagedCampaign,
 )

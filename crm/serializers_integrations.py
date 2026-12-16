@@ -6,6 +6,7 @@ from crm.models import (
     MetaCustomAudience,
     MetaLeadFormMapping,
     MetaLeadWebhookEvent,
+    MetaManagedCampaign,
 )
 
 
@@ -49,6 +50,7 @@ class MetaAdConnectionSerializer(serializers.ModelSerializer):
             'assign_to_group',
             'assign_to_group_name',
             'dataset_pixel_id',
+            'max_daily_budget',
             'status',
             'last_error',
             'last_lead_at',
@@ -178,4 +180,33 @@ class MetaCustomAudienceSerializer(serializers.ModelSerializer):
             'member_count_est',
             'last_synced_at',
             'created_at',
+        ]
+
+
+class MetaManagedCampaignSerializer(serializers.ModelSerializer):
+    page_name = serializers.CharField(source='connection.page_name', read_only=True, default='')
+
+    class Meta:
+        model = MetaManagedCampaign
+        fields = [
+            'id',
+            'connection',
+            'page_name',
+            'name',
+            'goal',
+            'status',
+            'daily_budget',
+            'currency',
+            'start_date',
+            'end_date',
+            'meta_campaign_id',
+            'meta_adset_id',
+            'meta_creative_id',
+            'meta_ad_id',
+            'meta_form_id',
+            'targeting_summary',
+            'creative_preview',
+            'error_message',
+            'created_at',
+            'updated_at',
         ]

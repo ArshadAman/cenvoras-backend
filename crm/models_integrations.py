@@ -70,6 +70,7 @@ class MetaAdConnection(models.Model):
         related_name='meta_ad_connections',
     )
     dataset_pixel_id = models.CharField(max_length=64, blank=True, default='')
+    max_daily_budget = models.DecimalField(max_digits=12, decimal_places=2, default=10000)
 
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='active')
     last_error = models.TextField(blank=True, default='')
@@ -358,4 +359,65 @@ class MetaCustomAudience(models.Model):
 
     def __str__(self):
         return f"MetaCustomAudience({self.audience_name}, {self.meta_audience_id})"
+
+
+class MetaManagedCampaign(models.Model):
+    """Tracks Meta Ad Campaigns created & managed directly inside Cenvora CRM."""
+
+    GOAL_CHOICES = [
+        ('leads', 'Get Phone/Form Leads'),
+        ('traffic', 'Send People to Website'),
+        ('whatsapp', 'Get WhatsApp Messages'),
+    ]
+    STATUS_CHOICES = [
+        ('PAUSED', 'Paused'),
+        ('ACTIVE', 'Active'),
+        ('FAILED', 'Failed'),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='crm_meta_managed_campaigns',
+    )
+    connection = models.ForeignKey(
+        MetaAdConnection,
+        on_delete=models.CASCADE,
+        related_name='managed_campaigns',
+    )
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='created_meta_campaigns',
+    )
+    idempotency_key = models.CharField(max_length=64, unique=True)
+    name = models.CharField(max_length=255)
+    goal = models.CharField(max_length=20, choices=GOAL_CHOICES, default='leads')
+    status = models.CharField(max_length=15, choices=STATUS_CHOICES, default='PAUSED')
+    daily_budget = models.DecimalField(max_digits=12, decimal_places=2)
+    currency = models.CharField(max_length=8, default='INR')
+    start_date = models.DateField(null=True, blank=True)
+    end_date = models.DateField(null=True, blank=True)
+    meta_campaign_id = models.CharField(max_length=64, blank=True, default='', db_index=True)
+    meta_adset_id = models.CharField(max_length=64, blank=True, default='')
+    meta_creative_id = models.CharField(max_length=64, blank=True, default='')
+    meta_ad_id = models.CharField(max_length=64, blank=True, default='')
+    meta_form_id = models.CharField(max_length=64, blank=True, default='')
+    targeting_summary = models.JSONField(default=dict, blank=True)
+    creative_preview = models.JSONField(default=dict, blank=True)
+    error_message = models.TextField(blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['tenant', 'status', '-created_at'], name='idx_meta_mgd_cmp_tenant'),
+        ]
+
+    def __str__(self):
+        return f"MetaManagedCampaign({self.name}, {self.status})"
 

@@ -21,20 +21,32 @@ from crm.meta_client import (
     MetaAPIError,
     MetaCircuitOpenError,
     build_oauth_url,
+    create_ad,
+    create_ad_campaign,
+    create_ad_creative,
+    create_ad_set,
+    create_lead_form,
+    create_lookalike_audience,
+    delete_meta_object,
     exchange_code_for_token,
     exchange_long_lived_token,
     fetch_ad_account_pixels,
     fetch_ad_accounts,
+    fetch_ad_level_insights,
     fetch_me,
     fetch_page_lead_forms,
     fetch_pages,
     get_meta_config,
+    search_targeting,
     subscribe_page_leadgen,
     unsubscribe_page_leadgen,
+    update_campaign_or_adset,
+    upload_ad_image,
     verify_webhook_signature,
 )
 from crm.meta_crypto import decrypt_meta_token, encrypt_meta_token
 from crm.models import (
+    ActivityLog,
     Deal,
     MetaAdConnection,
     MetaAdInsightDaily,
@@ -42,6 +54,7 @@ from crm.models import (
     MetaCustomAudience,
     MetaLeadFormMapping,
     MetaLeadWebhookEvent,
+    MetaManagedCampaign,
     Pipeline,
 )
 from crm.permissions import IsCRMManagerOrAdmin, IsCRMTenantMember
@@ -52,6 +65,7 @@ from crm.serializers_integrations import (
     MetaCustomAudienceSerializer,
     MetaLeadFormMappingSerializer,
     MetaLeadWebhookEventSerializer,
+    MetaManagedCampaignSerializer,
 )
 from crm.tasks_meta import (
     backfill_meta_form_leads_task,
@@ -469,6 +483,246 @@ class MetaAdConnectionViewSet(viewsets.ModelViewSet):
             logger.warning('Could not fetch pixels for conn=%s: %s', conn.id, exc)
             return Response({'pixels': [], 'warning': str(exc)})
 
+    @action(detail=True, methods=['post'], url_path='forms/create')
+    def create_form(self, request, pk=None):
+        conn = self.get_object()
+        tenant = get_active_tenant(request.user)
+        name = str(request.data.get('name') or '').strip()
+        if not name:
+            return Response({'detail': 'Form name is required.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        questions = request.data.get('questions') or [
+            {'type': 'FULL_NAME', 'key': 'full_name'},
+            {'type': 'PHONE', 'key': 'phone_number'},
+            {'type': 'EMAIL', 'key': 'email'},
+        ]
+        privacy_url = str(request.data.get('privacy_url') or 'https://cenvora.co.in/privacy').strip()
+        try:
+            page_token = decrypt_meta_token(conn.encrypted_page_token)
+            res = create_lead_form(conn.page_id, page_token, name, questions, privacy_url)
+            form_id = str(res.get('id') or '')
+            mapping = None
+            if form_id:
+                mapping = MetaLeadFormMapping.objects.create(
+                    tenant=tenant,
+                    connection=conn,
+                    meta_form_id=form_id,
+                    meta_form_name=name[:255],
+                    meta_form_status='ACTIVE',
+                    target_type=conn.target_type,
+                    target_campaign=conn.target_campaign,
+                    target_pipeline=conn.target_pipeline,
+                    assign_to_group=conn.assign_to_group,
+                )
+            ActivityLog.objects.create(
+                tenant=tenant,
+                actor=request.user,
+                activity_type='system',
+                subject=f'Created Meta Lead Form: {name}',
+                body=f'Form ID {form_id} on {conn.page_name or conn.page_id}',
+            )
+            return Response(
+                {
+                    'form_id': form_id,
+                    'mapping': MetaLeadFormMappingSerializer(mapping).data if mapping else None,
+                },
+                status=status.HTTP_201_CREATED,
+            )
+        except (MetaAPIError, MetaCircuitOpenError, ValueError) as exc:
+            return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+    @action(detail=True, methods=['post'], url_path='launch-campaign')
+    def launch_campaign(self, request, pk=None):
+        """Idempotent 4-step Meta Campaign -> Ad Set -> Creative -> Ad launcher (PAUSED default)."""
+        from decimal import Decimal, InvalidOperation
+
+        conn = self.get_object()
+        tenant = get_active_tenant(request.user)
+        if not conn.ad_account_id:
+            return Response(
+                {'detail': 'No Meta Ad Account is linked to this Page. Please add an Ad Account first.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        idempotency_key = str(request.data.get('idempotency_key') or '').strip()
+        if not idempotency_key:
+            idempotency_key = secrets.token_hex(16)
+
+        existing = MetaManagedCampaign.objects.filter(idempotency_key=idempotency_key, tenant=tenant).first()
+        if existing:
+            return Response(MetaManagedCampaignSerializer(existing).data, status=status.HTTP_200_OK)
+
+        lock_key = f'crm:meta:launch:{tenant.id}:{idempotency_key}'
+        if not cache.add(lock_key, 1, timeout=120):
+            return Response(
+                {'detail': 'Campaign launch already in progress.'},
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        name = str(request.data.get('name') or '').strip()
+        goal = str(request.data.get('goal') or 'leads').strip().lower()
+        headline = str(request.data.get('headline') or name).strip()
+        message = str(request.data.get('message') or '').strip()
+        cta_type = str(request.data.get('cta_type') or 'GET_QUOTE').strip()
+        link_url = str(request.data.get('link_url') or 'https://cenvora.co.in').strip()
+        lead_form_id = str(request.data.get('lead_form_id') or '').strip()
+        start_date = request.data.get('start_date') or None
+        end_date = request.data.get('end_date') or None
+
+        if not name or not message:
+            cache.delete(lock_key)
+            return Response({'detail': 'Campaign name and primary ad text are required.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            daily_budget = Decimal(str(request.data.get('daily_budget') or '0'))
+        except (InvalidOperation, ValueError):
+            cache.delete(lock_key)
+            return Response({'detail': 'Invalid daily budget amount.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        if daily_budget <= 0:
+            cache.delete(lock_key)
+            return Response({'detail': 'Daily budget must be greater than 0.'}, status=status.HTTP_400_BAD_REQUEST)
+        if daily_budget > conn.max_daily_budget:
+            cache.delete(lock_key)
+            return Response(
+                {'detail': f'Daily budget ₹{daily_budget} exceeds your safety cap of ₹{conn.max_daily_budget}/day.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Validate uploaded creative image (<= 8MB, JPG/PNG/WEBP) if supplied.
+        image_file = request.FILES.get('image')
+        image_bytes = None
+        image_filename = ''
+        if image_file:
+            if image_file.size > 8 * 1024 * 1024:
+                cache.delete(lock_key)
+                return Response({'detail': 'Creative image must be 8 MB or smaller.'}, status=status.HTTP_400_BAD_REQUEST)
+            if image_file.content_type not in ('image/jpeg', 'image/png', 'image/webp'):
+                cache.delete(lock_key)
+                return Response({'detail': 'Creative image must be JPG, PNG, or WEBP.'}, status=status.HTTP_400_BAD_REQUEST)
+            image_bytes = image_file.read()
+            image_filename = image_file.name
+
+        # Build targeting JSON safely.
+        countries = request.data.get('countries') or ['IN']
+        if isinstance(countries, str):
+            countries = [c.strip().upper() for c in countries.split(',') if c.strip()] or ['IN']
+        targeting = {
+            'geo_locations': {'countries': countries},
+            'age_min': int(request.data.get('age_min') or 18),
+            'age_max': int(request.data.get('age_max') or 65),
+        }
+        custom_aud_id = str(request.data.get('custom_audience_id') or '').strip()
+        if custom_aud_id:
+            targeting['custom_audiences'] = [{'id': custom_aud_id}]
+
+        objective_map = {
+            'leads': ('OUTCOME_LEADS', 'LEAD_GENERATION'),
+            'traffic': ('OUTCOME_TRAFFIC', 'LINK_CLICKS'),
+            'whatsapp': ('OUTCOME_ENGAGEMENT', 'CONVERSATIONS'),
+        }
+        objective, opt_goal = objective_map.get(goal, ('OUTCOME_LEADS', 'LEAD_GENERATION'))
+        daily_budget_paise = int(daily_budget * 100)
+
+        meta_campaign_id = ''
+        try:
+            user_token = decrypt_meta_token(conn.encrypted_user_token or conn.encrypted_page_token)
+            image_hash = ''
+            if image_bytes:
+                image_hash = upload_ad_image(conn.ad_account_id, user_token, image_bytes, image_filename)
+
+            cmp_res = create_ad_campaign(conn.ad_account_id, user_token, name, objective=objective, status='PAUSED')
+            meta_campaign_id = str(cmp_res.get('id') or '')
+
+            adset_res = create_ad_set(
+                conn.ad_account_id,
+                user_token,
+                meta_campaign_id,
+                f'{name} - Ad Set',
+                daily_budget_paise,
+                targeting,
+                optimization_goal=opt_goal,
+                page_id=conn.page_id,
+                start_time=f'{start_date}T00:00:00+0530' if start_date else None,
+                end_time=f'{end_date}T23:59:59+0530' if end_date else None,
+                status='PAUSED',
+            )
+            meta_adset_id = str(adset_res.get('id') or '')
+
+            creative_res = create_ad_creative(
+                conn.ad_account_id,
+                user_token,
+                conn.page_id,
+                f'{name} - Creative',
+                message=message,
+                headline=headline,
+                cta_type=cta_type,
+                image_hash=image_hash,
+                link_url=link_url,
+                lead_form_id=lead_form_id,
+            )
+            meta_creative_id = str(creative_res.get('id') or '')
+
+            ad_res = create_ad(
+                conn.ad_account_id,
+                user_token,
+                meta_adset_id,
+                meta_creative_id,
+                f'{name} - Ad',
+                status='PAUSED',
+            )
+            meta_ad_id = str(ad_res.get('id') or '')
+
+            managed = MetaManagedCampaign.objects.create(
+                tenant=tenant,
+                connection=conn,
+                created_by=request.user,
+                idempotency_key=idempotency_key,
+                name=name,
+                goal=goal,
+                status='PAUSED',
+                daily_budget=daily_budget,
+                currency='INR',
+                start_date=start_date,
+                end_date=end_date,
+                meta_campaign_id=meta_campaign_id,
+                meta_adset_id=meta_adset_id,
+                meta_creative_id=meta_creative_id,
+                meta_ad_id=meta_ad_id,
+                meta_form_id=lead_form_id,
+                targeting_summary=targeting,
+                creative_preview={'headline': headline, 'message': message, 'cta_type': cta_type},
+            )
+            ActivityLog.objects.create(
+                tenant=tenant,
+                actor=request.user,
+                activity_type='system',
+                subject=f'Launched Meta Campaign (PAUSED): {name}',
+                body=f'Daily budget ₹{daily_budget}/day · Campaign ID {meta_campaign_id}',
+            )
+            return Response(MetaManagedCampaignSerializer(managed).data, status=status.HTTP_201_CREATED)
+        except (MetaAPIError, MetaCircuitOpenError, ValueError) as exc:
+            if meta_campaign_id:
+                try:
+                    user_token = decrypt_meta_token(conn.encrypted_user_token or conn.encrypted_page_token)
+                    delete_meta_object(meta_campaign_id, user_token)
+                except Exception:
+                    pass
+            MetaManagedCampaign.objects.create(
+                tenant=tenant,
+                connection=conn,
+                created_by=request.user,
+                idempotency_key=idempotency_key,
+                name=name,
+                goal=goal,
+                status='FAILED',
+                daily_budget=daily_budget,
+                error_message=str(exc),
+            )
+            return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        finally:
+            cache.delete(lock_key)
+
 
 class MetaWebhookAPIView(APIView):
     """Public Meta webhook receiver: GET hub.challenge verification, POST HMAC-verified fast ACK."""
@@ -674,3 +928,199 @@ class MetaCustomAudienceViewSet(viewsets.ReadOnlyModelViewSet):
     def get_queryset(self):
         tenant = get_active_tenant(self.request.user)
         return MetaCustomAudience.objects.filter(tenant=tenant).select_related('connection')
+
+    @action(detail=True, methods=['post'], url_path='lookalike', permission_classes=[IsCRMManagerOrAdmin])
+    def lookalike(self, request, pk=None):
+        aud = self.get_object()
+        conn = aud.connection
+        if not conn.ad_account_id:
+            return Response({'detail': 'No ad account linked.'}, status=status.HTTP_400_BAD_REQUEST)
+        ratio = float(request.data.get('ratio') or 0.01)
+        ratio = min(max(ratio, 0.01), 0.10)
+        country = str(request.data.get('country') or 'IN').upper()[:2]
+        name = f"Lookalike ({int(ratio * 100)}%, {country}) - {aud.audience_name}"[:100]
+        try:
+            user_token = decrypt_meta_token(conn.encrypted_user_token or conn.encrypted_page_token)
+            resp = create_lookalike_audience(
+                conn.ad_account_id,
+                user_token,
+                aud.meta_audience_id,
+                name=name,
+                country=country,
+                ratio=ratio,
+            )
+            lal_id = str(resp.get('id') or '')
+            lal, _ = MetaCustomAudience.objects.get_or_create(
+                connection=conn,
+                stage_key=f'lal_{aud.stage_key}_{int(ratio * 100)}'[:64],
+                defaults={
+                    'tenant': aud.tenant,
+                    'audience_name': name,
+                    'meta_audience_id': lal_id,
+                    'last_synced_at': timezone.now(),
+                },
+            )
+            return Response(MetaCustomAudienceSerializer(lal).data, status=status.HTTP_201_CREATED)
+        except (MetaAPIError, MetaCircuitOpenError, ValueError) as exc:
+            return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+
+class MetaManagedCampaignListAPIView(APIView):
+    """List Cenvora-managed Meta campaigns for the active tenant."""
+
+    permission_classes = [IsCRMTenantMember]
+
+    def get(self, request):
+        tenant = get_active_tenant(request.user)
+        qs = MetaManagedCampaign.objects.filter(tenant=tenant).select_related('connection')[:50]
+        return Response({'campaigns': MetaManagedCampaignSerializer(qs, many=True).data})
+
+
+class MetaCampaignControlAPIView(APIView):
+    """Pause/Resume or edit Daily Budget on a Meta campaign (Admin/Manager only)."""
+
+    permission_classes = [IsCRMManagerOrAdmin]
+
+    def patch(self, request, meta_campaign_id):
+        from decimal import Decimal, InvalidOperation
+
+        tenant = get_active_tenant(request.user)
+        managed = MetaManagedCampaign.objects.select_related('connection').filter(
+            tenant=tenant,
+            meta_campaign_id=meta_campaign_id,
+        ).first()
+        conn = managed.connection if managed else MetaAdConnection.objects.filter(
+            tenant=tenant, status='active'
+        ).first()
+        if not conn:
+            return Response({'detail': 'No active Meta connection found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        new_status = request.data.get('status')
+        if new_status and new_status not in ('ACTIVE', 'PAUSED'):
+            return Response({'detail': 'status must be ACTIVE or PAUSED.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        budget_paise = None
+        new_budget = None
+        if 'daily_budget' in request.data and request.data['daily_budget'] is not None:
+            try:
+                new_budget = Decimal(str(request.data['daily_budget']))
+            except (InvalidOperation, ValueError):
+                return Response({'detail': 'Invalid daily_budget.'}, status=status.HTTP_400_BAD_REQUEST)
+            if new_budget <= 0 or new_budget > conn.max_daily_budget:
+                return Response(
+                    {'detail': f'Daily budget must be between ₹1 and ₹{conn.max_daily_budget}.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            budget_paise = int(new_budget * 100)
+
+        try:
+            user_token = decrypt_meta_token(conn.encrypted_user_token or conn.encrypted_page_token)
+            if new_status:
+                update_campaign_or_adset(meta_campaign_id, user_token, status=new_status)
+                if managed and managed.meta_adset_id:
+                    update_campaign_or_adset(managed.meta_adset_id, user_token, status=new_status)
+                if managed and managed.meta_ad_id:
+                    update_campaign_or_adset(managed.meta_ad_id, user_token, status=new_status)
+            if budget_paise is not None and managed and managed.meta_adset_id:
+                update_campaign_or_adset(managed.meta_adset_id, user_token, daily_budget_paise=budget_paise)
+        except (MetaAPIError, MetaCircuitOpenError, ValueError) as exc:
+            return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        if managed:
+            if new_status:
+                managed.status = new_status
+            if new_budget is not None:
+                managed.daily_budget = new_budget
+            managed.save()
+
+        ActivityLog.objects.create(
+            tenant=tenant,
+            actor=request.user,
+            activity_type='system',
+            subject=f'Updated Meta Campaign {meta_campaign_id}',
+            body=f'status={new_status or "unchanged"}, daily_budget={new_budget or "unchanged"}',
+        )
+        return Response({'status': new_status or (managed.status if managed else 'ok'), 'daily_budget': str(new_budget) if new_budget is not None else None})
+
+
+class MetaCampaignDuplicateAPIView(APIView):
+    """Clone an existing Cenvora-managed Meta campaign as PAUSED."""
+
+    permission_classes = [IsCRMManagerOrAdmin]
+
+    def post(self, request, meta_campaign_id):
+        tenant = get_active_tenant(request.user)
+        orig = MetaManagedCampaign.objects.select_related('connection').filter(
+            tenant=tenant,
+            meta_campaign_id=meta_campaign_id,
+        ).first()
+        if not orig:
+            return Response({'detail': 'Campaign not found in Cenvora.'}, status=status.HTTP_404_NOT_FOUND)
+        conn = orig.connection
+        new_name = f'{orig.name} (Copy)'[:200]
+        try:
+            user_token = decrypt_meta_token(conn.encrypted_user_token or conn.encrypted_page_token)
+            cmp_res = create_ad_campaign(conn.ad_account_id, user_token, new_name, status='PAUSED')
+            clone = MetaManagedCampaign.objects.create(
+                tenant=tenant,
+                connection=conn,
+                created_by=request.user,
+                idempotency_key=secrets.token_hex(16),
+                name=new_name,
+                goal=orig.goal,
+                status='PAUSED',
+                daily_budget=orig.daily_budget,
+                currency=orig.currency,
+                meta_campaign_id=str(cmp_res.get('id') or ''),
+                meta_form_id=orig.meta_form_id,
+                targeting_summary=orig.targeting_summary,
+                creative_preview=orig.creative_preview,
+            )
+            return Response(MetaManagedCampaignSerializer(clone).data, status=status.HTTP_201_CREATED)
+        except (MetaAPIError, MetaCircuitOpenError, ValueError) as exc:
+            return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+
+class MetaAdLevelInsightsAPIView(APIView):
+    """Fetch ad/creative-level breakdown for a specific Meta campaign."""
+
+    permission_classes = [IsCRMTenantMember]
+
+    def get(self, request):
+        tenant = get_active_tenant(request.user)
+        campaign_id = str(request.query_params.get('meta_campaign_id') or '').strip()
+        days = max(1, min(int(request.query_params.get('days') or 30), 90))
+        if not campaign_id:
+            return Response({'ads': []})
+        conn = MetaAdConnection.objects.filter(tenant=tenant, status='active').exclude(ad_account_id='').first()
+        if not conn:
+            return Response({'ads': []})
+        until = timezone.now().date()
+        since = until - timedelta(days=days)
+        try:
+            user_token = decrypt_meta_token(conn.encrypted_user_token or conn.encrypted_page_token)
+            rows = fetch_ad_level_insights(conn.ad_account_id, user_token, campaign_id, since.isoformat(), until.isoformat())
+            return Response({'ads': rows})
+        except (MetaAPIError, MetaCircuitOpenError, ValueError) as exc:
+            return Response({'ads': [], 'warning': str(exc)})
+
+
+class MetaTargetingSearchAPIView(APIView):
+    """Search Meta geolocation or interest targeting suggestions."""
+
+    permission_classes = [IsCRMManagerOrAdmin]
+
+    def get(self, request):
+        tenant = get_active_tenant(request.user)
+        q = str(request.query_params.get('q') or '').strip()
+        stype = str(request.query_params.get('type') or 'location').strip()
+        if len(q) < 2:
+            return Response({'results': []})
+        conn = MetaAdConnection.objects.filter(tenant=tenant, status='active').first()
+        if not conn:
+            return Response({'results': []})
+        try:
+            user_token = decrypt_meta_token(conn.encrypted_user_token or conn.encrypted_page_token)
+            return Response({'results': search_targeting(user_token, stype, q)})
+        except (MetaAPIError, MetaCircuitOpenError, ValueError) as exc:
+            return Response({'results': [], 'warning': str(exc)})

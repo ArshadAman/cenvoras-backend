@@ -21,6 +21,7 @@ CB_FAILURE_THRESHOLD = 5
 CB_OPEN_SECONDS = 60
 
 META_OAUTH_SCOPES = (
+    'ads_management',
     'ads_read',
     'business_management',
     'email',
@@ -123,7 +124,14 @@ def _record_failure() -> None:
         logger.warning('Meta Graph API circuit breaker OPENED for %ss after %s failures', CB_OPEN_SECONDS, failures)
 
 
-def _graph_request(method: str, path: str, *, params: dict | None = None, data: dict | None = None) -> dict:
+def _graph_request(
+    method: str,
+    path: str,
+    *,
+    params: dict | None = None,
+    data: dict | None = None,
+    files: dict | None = None,
+) -> dict:
     """Issue a bounded, circuit-breaker-protected request to the pinned Meta Graph API base URL."""
     _check_circuit_breaker()
     clean_path = '/' + path.lstrip('/')
@@ -134,6 +142,7 @@ def _graph_request(method: str, path: str, *, params: dict | None = None, data: 
             url,
             params=params,
             data=data,
+            files=files,
             timeout=DEFAULT_TIMEOUT,
         )
     except (Timeout, RequestException) as exc:
@@ -387,4 +396,250 @@ def update_custom_audience_users(
             'access_token': user_token,
         },
     )
+
+
+def upload_ad_image(ad_account_id: str, user_token: str, file_bytes: bytes, filename: str) -> str:
+    """Upload a validated image binary to Meta Ad Account and return its image hash."""
+    acct = ad_account_id if ad_account_id.startswith('act_') else f'act_{ad_account_id}'
+    resp = _graph_request(
+        'POST',
+        f'/{acct}/adimages',
+        data={'access_token': user_token},
+        files={'filename': (filename or 'creative.jpg', file_bytes)},
+    )
+    images = resp.get('images') or {}
+    for _name, info in images.items():
+        if isinstance(info, dict) and info.get('hash'):
+            return str(info['hash'])
+    raise MetaAPIError('Meta did not return an image hash for the uploaded creative.')
+
+
+def create_lead_form(
+    page_id: str,
+    page_token: str,
+    name: str,
+    questions: list[dict],
+    privacy_url: str = 'https://cenvora.co.in/privacy',
+) -> dict:
+    """Create an Instant Lead Form directly on a Facebook Page."""
+    import json
+
+    return _graph_request(
+        'POST',
+        f'/{page_id}/leadgen_forms',
+        data={
+            'name': name[:100],
+            'questions': json.dumps(questions),
+            'privacy_policy': json.dumps({'url': privacy_url, 'link_text': 'Privacy Policy'}),
+            'follow_up_action_url': privacy_url,
+            'access_token': page_token,
+        },
+    )
+
+
+def create_ad_campaign(
+    ad_account_id: str,
+    user_token: str,
+    name: str,
+    objective: str = 'OUTCOME_LEADS',
+    status: str = 'PAUSED',
+) -> dict:
+    acct = ad_account_id if ad_account_id.startswith('act_') else f'act_{ad_account_id}'
+    return _graph_request(
+        'POST',
+        f'/{acct}/campaigns',
+        data={
+            'name': name[:200],
+            'objective': objective,
+            'status': status,
+            'special_ad_categories': '[]',
+            'access_token': user_token,
+        },
+    )
+
+
+def create_ad_set(
+    ad_account_id: str,
+    user_token: str,
+    campaign_id: str,
+    name: str,
+    daily_budget_paise: int,
+    targeting: dict,
+    optimization_goal: str = 'LEAD_GENERATION',
+    billing_event: str = 'IMPRESSIONS',
+    page_id: str | None = None,
+    start_time: str | None = None,
+    end_time: str | None = None,
+    status: str = 'PAUSED',
+) -> dict:
+    import json
+
+    acct = ad_account_id if ad_account_id.startswith('act_') else f'act_{ad_account_id}'
+    data = {
+        'name': name[:200],
+        'campaign_id': campaign_id,
+        'daily_budget': str(int(daily_budget_paise)),
+        'billing_event': billing_event,
+        'optimization_goal': optimization_goal,
+        'bid_strategy': 'LOWEST_COST_WITHOUT_CAP',
+        'targeting': json.dumps(targeting),
+        'status': status,
+        'access_token': user_token,
+    }
+    if page_id and optimization_goal == 'LEAD_GENERATION':
+        data['promoted_object'] = json.dumps({'page_id': page_id})
+    if start_time:
+        data['start_time'] = start_time
+    if end_time:
+        data['end_time'] = end_time
+    return _graph_request('POST', f'/{acct}/adsets', data=data)
+
+
+def create_ad_creative(
+    ad_account_id: str,
+    user_token: str,
+    page_id: str,
+    name: str,
+    message: str,
+    headline: str,
+    cta_type: str = 'GET_QUOTE',
+    image_hash: str = '',
+    link_url: str = 'https://cenvora.co.in',
+    lead_form_id: str = '',
+) -> dict:
+    import json
+
+    acct = ad_account_id if ad_account_id.startswith('act_') else f'act_{ad_account_id}'
+    link_data = {
+        'message': message,
+        'name': headline[:200],
+        'link': link_url or 'https://cenvora.co.in',
+        'call_to_action': {'type': cta_type},
+    }
+    if image_hash:
+        link_data['image_hash'] = image_hash
+    if lead_form_id:
+        link_data['call_to_action']['value'] = {'lead_gen_form_id': lead_form_id}
+
+    story_spec = {
+        'page_id': page_id,
+        'link_data': link_data,
+    }
+    return _graph_request(
+        'POST',
+        f'/{acct}/adcreatives',
+        data={
+            'name': name[:200],
+            'object_story_spec': json.dumps(story_spec),
+            'access_token': user_token,
+        },
+    )
+
+
+def create_ad(
+    ad_account_id: str,
+    user_token: str,
+    adset_id: str,
+    creative_id: str,
+    name: str,
+    status: str = 'PAUSED',
+) -> dict:
+    import json
+
+    acct = ad_account_id if ad_account_id.startswith('act_') else f'act_{ad_account_id}'
+    return _graph_request(
+        'POST',
+        f'/{acct}/ads',
+        data={
+            'name': name[:200],
+            'adset_id': adset_id,
+            'creative': json.dumps({'creative_id': creative_id}),
+            'status': status,
+            'access_token': user_token,
+        },
+    )
+
+
+def update_campaign_or_adset(
+    object_id: str,
+    user_token: str,
+    status: str | None = None,
+    daily_budget_paise: int | None = None,
+) -> dict:
+    data = {'access_token': user_token}
+    if status:
+        data['status'] = status
+    if daily_budget_paise is not None:
+        data['daily_budget'] = str(int(daily_budget_paise))
+    return _graph_request('POST', f'/{object_id}', data=data)
+
+
+def delete_meta_object(object_id: str, user_token: str) -> dict:
+    """Best-effort cleanup helper for compensating rollback."""
+    return _graph_request('DELETE', f'/{object_id}', params={'access_token': user_token})
+
+
+def create_lookalike_audience(
+    ad_account_id: str,
+    user_token: str,
+    origin_audience_id: str,
+    name: str,
+    country: str = 'IN',
+    ratio: float = 0.01,
+) -> dict:
+    import json
+
+    acct = ad_account_id if ad_account_id.startswith('act_') else f'act_{ad_account_id}'
+    return _graph_request(
+        'POST',
+        f'/{acct}/customaudiences',
+        data={
+            'name': name[:100],
+            'subtype': 'LOOKALIKE',
+            'origin_audience_id': origin_audience_id,
+            'lookalike_spec': json.dumps({
+                'type': 'similarity',
+                'country': country.upper()[:2],
+                'ratio': float(ratio),
+            }),
+            'access_token': user_token,
+        },
+    )
+
+
+def fetch_ad_level_insights(
+    ad_account_id: str,
+    user_token: str,
+    campaign_id: str,
+    since: str,
+    until: str,
+) -> list[dict]:
+    import json
+
+    acct = ad_account_id if ad_account_id.startswith('act_') else f'act_{ad_account_id}'
+    data = _graph_request(
+        'GET',
+        f'/{acct}/insights',
+        params={
+            'level': 'ad',
+            'filtering': json.dumps([
+                {'field': 'campaign.id', 'operator': 'EQUAL', 'value': str(campaign_id)}
+            ]),
+            'time_range': json.dumps({'since': since, 'until': until}),
+            'fields': 'ad_id,ad_name,spend,impressions,clicks,actions',
+            'limit': 100,
+            'access_token': user_token,
+        },
+    )
+    return data.get('data') or []
+
+
+def search_targeting(user_token: str, search_type: str, query: str) -> list[dict]:
+    """Search Meta cities/states (adgeolocation) or interests (adinterest)."""
+    stype = 'adinterest' if search_type == 'interest' else 'adgeolocation'
+    params = {'type': stype, 'q': query, 'limit': 15, 'access_token': user_token}
+    if stype == 'adgeolocation':
+        params['location_types'] = '["city","region","country"]'
+    data = _graph_request('GET', '/search', params=params)
+    return data.get('data') or []
 

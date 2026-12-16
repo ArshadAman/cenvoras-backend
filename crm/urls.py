@@ -32,13 +32,18 @@ from crm.views_forms import (
 )
 from crm.views_integrations import (
     MetaAdConnectionViewSet,
+    MetaAdLevelInsightsAPIView,
+    MetaCampaignControlAPIView,
+    MetaCampaignDuplicateAPIView,
     MetaConversionEventViewSet,
     MetaCustomAudienceViewSet,
     MetaInsightsCampaignsAPIView,
     MetaInsightsSummaryAPIView,
+    MetaManagedCampaignListAPIView,
     MetaOAuthCallbackAPIView,
     MetaOAuthUrlAPIView,
     MetaPendingAssetsAPIView,
+    MetaTargetingSearchAPIView,
     MetaWebhookAPIView,
     MetaWebhookEventViewSet,
 )
@@ -92,5 +97,10 @@ urlpatterns = [
     path('integrations/meta/webhook/', MetaWebhookAPIView.as_view(), name='crm-meta-webhook'),
     path('integrations/meta/insights/', MetaInsightsSummaryAPIView.as_view(), name='crm-meta-insights'),
     path('integrations/meta/insights/campaigns/', MetaInsightsCampaignsAPIView.as_view(), name='crm-meta-insights-campaigns'),
+    path('integrations/meta/insights/ads/', MetaAdLevelInsightsAPIView.as_view(), name='crm-meta-insights-ads'),
+    path('integrations/meta/managed-campaigns/', MetaManagedCampaignListAPIView.as_view(), name='crm-meta-managed-campaigns'),
+    path('integrations/meta/campaigns/<str:meta_campaign_id>/', MetaCampaignControlAPIView.as_view(), name='crm-meta-campaign-control'),
+    path('integrations/meta/campaigns/<str:meta_campaign_id>/duplicate/', MetaCampaignDuplicateAPIView.as_view(), name='crm-meta-campaign-duplicate'),
+    path('integrations/meta/targeting/search/', MetaTargetingSearchAPIView.as_view(), name='crm-meta-targeting-search'),
     path('', include(router.urls)),
 ]

@@ -32,6 +32,7 @@ from crm.models import (
     MetaCustomAudience,
     MetaLeadFormMapping,
     MetaLeadWebhookEvent,
+    MetaManagedCampaign,
     Pipeline,
     PipelineStage,
 )
@@ -362,3 +363,134 @@ class MetaWebhookAndOAuthTests(TestCase):
         self.assertEqual(resp.json()['pixels'], [
             {'id': '111222333444', 'name': 'Cenvora CRM Dataset', 'ad_account_id': 'act_123456'}
         ])
+
+    def test_launch_campaign_enforces_spend_cap_and_rbac(self):
+        self.conn.ad_account_id = 'act_123456'
+        self.conn.max_daily_budget = 5000
+        self.conn.encrypted_user_token = encrypt_meta_token('user_tok_xyz')
+        self.conn.save()
+
+        # Non-manager rep denied (403)
+        rep = User.objects.create_user(
+            email='rep@example.com',
+            username='rep_user',
+            password='Password123!',
+            role='employee',
+        )
+        self.client.force_authenticate(rep)
+        with patch('crm.permissions.get_tenant_entitlements', return_value={'has_crm': True}):
+            denied = self.client.post(
+                f'/api/crm/integrations/meta/connections/{self.conn.id}/launch-campaign/',
+                {'name': 'Rep Test', 'message': 'Hi', 'daily_budget': 500},
+                format='json',
+            )
+        self.assertEqual(denied.status_code, 403)
+
+        # Manager exceeding max_daily_budget rejected (400)
+        self.client.force_authenticate(self.tenant)
+        with patch('crm.permissions.get_tenant_entitlements', return_value={'has_crm': True}):
+            over_cap = self.client.post(
+                f'/api/crm/integrations/meta/connections/{self.conn.id}/launch-campaign/',
+                {'name': 'Over Cap', 'message': 'Hi', 'daily_budget': 9999},
+                format='json',
+            )
+        self.assertEqual(over_cap.status_code, 400)
+        self.assertIn('safety cap', over_cap.json()['detail'])
+
+    @patch('crm.views_integrations.create_ad')
+    @patch('crm.views_integrations.create_ad_creative')
+    @patch('crm.views_integrations.create_ad_set')
+    @patch('crm.views_integrations.create_ad_campaign')
+    def test_launch_campaign_idempotent_paused_and_controls(self, mock_cmp, mock_adset, mock_creative, mock_ad):
+        self.conn.ad_account_id = 'act_123456'
+        self.conn.encrypted_user_token = encrypt_meta_token('user_tok_xyz')
+        self.conn.save()
+
+        mock_cmp.return_value = {'id': 'cmp_live_1'}
+        mock_adset.return_value = {'id': 'adset_1'}
+        mock_creative.return_value = {'id': 'cr_1'}
+        mock_ad.return_value = {'id': 'ad_1'}
+
+        self.client.force_authenticate(self.tenant)
+        payload = {
+            'idempotency_key': 'idem_key_unique_1',
+            'name': 'Diwali Lead Blast',
+            'goal': 'leads',
+            'headline': 'Get 20% Off',
+            'message': 'Book your free demo today!',
+            'daily_budget': 500,
+        }
+        with patch('crm.permissions.get_tenant_entitlements', return_value={'has_crm': True}):
+            res1 = self.client.post(
+                f'/api/crm/integrations/meta/connections/{self.conn.id}/launch-campaign/',
+                payload,
+                format='json',
+            )
+            res2 = self.client.post(
+                f'/api/crm/integrations/meta/connections/{self.conn.id}/launch-campaign/',
+                payload,
+                format='json',
+            )
+        self.assertEqual(res1.status_code, 201)
+        self.assertEqual(res1.json()['status'], 'PAUSED')
+        self.assertEqual(res2.status_code, 200)
+        self.assertEqual(MetaManagedCampaign.objects.filter(tenant=self.tenant).count(), 1)
+        mock_cmp.assert_called_once()
+
+        # Test Pause/Resume & budget edit
+        with patch('crm.views_integrations.update_campaign_or_adset') as mock_upd, \
+             patch('crm.permissions.get_tenant_entitlements', return_value={'has_crm': True}):
+            patch_res = self.client.patch(
+                '/api/crm/integrations/meta/campaigns/cmp_live_1/',
+                {'status': 'ACTIVE', 'daily_budget': 1200},
+                format='json',
+            )
+        self.assertEqual(patch_res.status_code, 200)
+        self.assertEqual(mock_upd.call_count, 4)
+
+    @patch('crm.views_integrations.delete_meta_object')
+    @patch('crm.views_integrations.create_ad_set')
+    @patch('crm.views_integrations.create_ad_campaign')
+    def test_launch_campaign_rollback_on_adset_failure(self, mock_cmp, mock_adset, mock_del):
+        from crm.meta_client import MetaAPIError
+
+        self.conn.ad_account_id = 'act_123456'
+        self.conn.encrypted_user_token = encrypt_meta_token('user_tok_xyz')
+        self.conn.save()
+
+        mock_cmp.return_value = {'id': 'cmp_orphan_1'}
+        mock_adset.side_effect = MetaAPIError('Invalid targeting', status_code=400)
+
+        self.client.force_authenticate(self.tenant)
+        with patch('crm.permissions.get_tenant_entitlements', return_value={'has_crm': True}):
+            res = self.client.post(
+                f'/api/crm/integrations/meta/connections/{self.conn.id}/launch-campaign/',
+                {'name': 'Fail Test', 'message': 'Hi', 'daily_budget': 500},
+                format='json',
+            )
+        self.assertEqual(res.status_code, 400)
+        mock_del.assert_called_once_with('cmp_orphan_1', 'user_tok_xyz')
+        self.assertEqual(MetaManagedCampaign.objects.filter(status='FAILED').count(), 1)
+
+    @patch('crm.views_integrations.create_lookalike_audience')
+    def test_create_lookalike_audience(self, mock_lal):
+        self.conn.ad_account_id = 'act_123456'
+        self.conn.encrypted_user_token = encrypt_meta_token('user_tok_xyz')
+        self.conn.save()
+        aud = MetaCustomAudience.objects.create(
+            tenant=self.tenant,
+            connection=self.conn,
+            stage_key='closed-won',
+            audience_name='Cenvora CRM - Closed Won',
+            meta_audience_id='aud_src_1',
+        )
+        mock_lal.return_value = {'id': 'aud_lal_1'}
+        self.client.force_authenticate(self.tenant)
+        with patch('crm.permissions.get_tenant_entitlements', return_value={'has_crm': True}):
+            res = self.client.post(
+                f'/api/crm/integrations/meta/audiences/{aud.id}/lookalike/',
+                {'ratio': 0.01, 'country': 'IN'},
+                format='json',
+            )
+        self.assertEqual(res.status_code, 201)
+        self.assertEqual(res.json()['meta_audience_id'], 'aud_lal_1')

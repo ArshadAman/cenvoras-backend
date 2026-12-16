@@ -165,8 +165,11 @@ def _graph_request(
 
     if resp.status_code >= 400 or 'error' in payload:
         err = payload.get('error') or {}
+        base_msg = err.get('message') or f'Meta Graph API error ({resp.status_code}).'
+        detail = err.get('error_user_msg') or err.get('error_user_title') or ''
+        full_msg = f'{base_msg}: {detail}' if detail and detail not in base_msg else base_msg
         raise MetaAPIError(
-            err.get('message') or f'Meta Graph API error ({resp.status_code}).',
+            full_msg,
             code=err.get('code'),
             status_code=resp.status_code,
         )
@@ -453,6 +456,7 @@ def create_ad_campaign(
             'objective': objective,
             'status': status,
             'special_ad_categories': '[]',
+            'is_adset_budget_sharing_enabled': 'false',
             'access_token': user_token,
         },
     )
@@ -475,6 +479,8 @@ def create_ad_set(
     import json
 
     acct = ad_account_id if ad_account_id.startswith('act_') else f'act_{ad_account_id}'
+    safe_targeting = dict(targeting or {})
+    safe_targeting.setdefault('targeting_automation', {'advantage_audience': 0})
     data = {
         'name': name[:200],
         'campaign_id': campaign_id,
@@ -482,10 +488,14 @@ def create_ad_set(
         'billing_event': billing_event,
         'optimization_goal': optimization_goal,
         'bid_strategy': 'LOWEST_COST_WITHOUT_CAP',
-        'targeting': json.dumps(targeting),
+        'targeting': json.dumps(safe_targeting),
         'status': status,
         'access_token': user_token,
     }
+    if optimization_goal == 'LINK_CLICKS':
+        data['destination_type'] = 'WEBSITE'
+    elif optimization_goal == 'LEAD_GENERATION':
+        data['destination_type'] = 'ON_AD'
     if page_id and optimization_goal == 'LEAD_GENERATION':
         data['promoted_object'] = json.dumps({'page_id': page_id})
     if start_time:

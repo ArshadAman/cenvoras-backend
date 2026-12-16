@@ -639,3 +639,191 @@ def backfill_meta_form_leads_task(self, connection_id: str, days: int = 30) -> d
                 break
 
     return {'status': 'ok', 'enqueued': enqueued, 'forms_scanned': len(forms)}
+
+
+@shared_task(
+    bind=True,
+    queue='crm_low',
+    max_retries=2,
+)
+def evaluate_meta_automation_rules_task(self) -> dict:
+    """Evaluate active spend-protection/scaling MetaAutomationRules against recent insights."""
+    from django.db.models import Sum
+    from crm.meta_client import update_campaign_or_adset
+    from crm.models import (
+        ActivityLog,
+        MetaAdInsightDaily,
+        MetaAutomationRule,
+        MetaManagedCampaign,
+    )
+
+    since = timezone.now().date() - timedelta(days=7)
+    rules = MetaAutomationRule.objects.select_related('connection', 'tenant').filter(
+        is_active=True,
+        connection__status='active',
+    )
+    triggered = 0
+
+    for rule in rules:
+        conn = rule.connection
+        if not conn.ad_account_id:
+            continue
+        rows = (
+            MetaAdInsightDaily.objects.filter(connection=conn, date__gte=since)
+            .values('meta_campaign_id', 'meta_campaign_name')
+            .annotate(
+                spend=Sum('spend'),
+                impressions=Sum('impressions'),
+                clicks=Sum('clicks'),
+                leads=Sum('leads_count'),
+            )
+        )
+        for r in rows:
+            spend = Decimal(str(r['spend'] or 0))
+            if spend < rule.min_spend_guard:
+                continue
+            leads = int(r['leads'] or 0)
+            clicks = int(r['clicks'] or 0)
+            impr = int(r['impressions'] or 0)
+
+            val = Decimal('0')
+            if rule.metric == 'spend':
+                val = spend
+            elif rule.metric == 'cpl':
+                val = (spend / Decimal(leads)) if leads > 0 else spend
+            elif rule.metric == 'ctr':
+                val = (Decimal(clicks) / Decimal(impr) * Decimal('100')) if impr > 0 else Decimal('0')
+
+            breach = (val > rule.threshold) if rule.operator == 'gt' else (val < rule.threshold)
+            if not breach:
+                continue
+
+            cid = r['meta_campaign_id']
+            try:
+                user_token = decrypt_meta_token(conn.encrypted_user_token or conn.encrypted_page_token)
+                if rule.action_type == 'pause_adset':
+                    update_campaign_or_adset(cid, user_token, status='PAUSED')
+                    MetaManagedCampaign.objects.filter(
+                        tenant=rule.tenant, meta_campaign_id=cid
+                    ).update(status='PAUSED')
+                elif rule.action_type == 'boost_budget_20':
+                    mgd = MetaManagedCampaign.objects.filter(
+                        tenant=rule.tenant, meta_campaign_id=cid
+                    ).first()
+                    if mgd and mgd.meta_adset_id:
+                        new_budget = min(conn.max_daily_budget, mgd.daily_budget * Decimal('1.20'))
+                        update_campaign_or_adset(
+                            mgd.meta_adset_id,
+                            user_token,
+                            daily_budget_paise=int(new_budget * 100),
+                        )
+                        mgd.daily_budget = new_budget
+                        mgd.save(update_fields=['daily_budget', 'updated_at'])
+            except (MetaAPIError, MetaCircuitOpenError, ValueError) as exc:
+                logger.warning('Rule %s failed on campaign %s: %s', rule.id, cid, exc)
+                continue
+
+            rule.last_triggered_at = timezone.now()
+            rule.trigger_count = (rule.trigger_count or 0) + 1
+            rule.save(update_fields=['last_triggered_at', 'trigger_count'])
+            ActivityLog.objects.create(
+                tenant=rule.tenant,
+                activity_type='system',
+                subject=f'Meta Rule Triggered: {rule.name}',
+                body=f'Campaign {r["meta_campaign_name"]} ({cid}) met {rule.metric}={round(val, 2)} -> {rule.action_type}',
+            )
+            triggered += 1
+
+    return {'status': 'ok', 'triggered': triggered}
+
+
+@shared_task(
+    bind=True,
+    queue='crm_low',
+    autoretry_for=(MetaCircuitOpenError,),
+    retry_backoff=True,
+    retry_jitter=True,
+    max_retries=5,
+)
+def sync_invoice_payment_to_meta_capi_task(
+    self,
+    invoice_id: str,
+    amount_paid: str,
+    payment_count: int = 1,
+) -> dict:
+    """Fire deterministic Meta CAPI Purchase event when cash is collected on a Meta-attributed invoice."""
+    from crm.models import AgencyInvoice, MetaAdConnection, MetaConversionEvent
+
+    inv = AgencyInvoice.objects.select_related('tenant', 'deal', 'contact').filter(id=invoice_id).first()
+    if not inv:
+        return {'status': 'invoice_not_found'}
+
+    contact = inv.contact or (inv.deal.primary_contact if inv.deal else None)
+    em_hash = hash_meta_email(contact.email if contact else '')
+    ph_hash = hash_meta_phone(contact.phone if contact else '')
+    leadgen_id = ''
+    if inv.deal and isinstance(inv.deal.custom_data, dict):
+        meta_ctx = inv.deal.custom_data.get('meta_ads') or inv.deal.custom_data
+        leadgen_id = str(meta_ctx.get('leadgen_id') or '')
+
+    user_data = {}
+    if em_hash:
+        user_data['em'] = [em_hash]
+    if ph_hash:
+        user_data['ph'] = [ph_hash]
+    if leadgen_id:
+        user_data['lead_id'] = leadgen_id
+    if not user_data:
+        return {'status': 'no_user_data'}
+
+    conns = MetaAdConnection.objects.filter(tenant=inv.tenant, status='active').exclude(dataset_pixel_id='')
+    sent = 0
+    for conn in conns:
+        event_id = hashlib.sha256(f'inv:{inv.id}:{conn.id}:{payment_count}'.encode('utf-8')).hexdigest()[:40]
+        capi_evt, created = MetaConversionEvent.objects.get_or_create(
+            event_id=event_id,
+            defaults={
+                'tenant': inv.tenant,
+                'connection': conn,
+                'deal': inv.deal,
+                'stage_name': f'Invoice Paid ({inv.invoice_number})',
+                'meta_event_name': 'Purchase',
+                'value': Decimal(str(amount_paid or 0)),
+                'currency': inv.currency or 'INR',
+                'status': 'pending',
+            },
+        )
+        if not created and capi_evt.status == 'sent':
+            continue
+        try:
+            user_token = decrypt_meta_token(conn.encrypted_user_token or conn.encrypted_page_token)
+            resp = send_capi_events(
+                conn.dataset_pixel_id,
+                user_token,
+                [{
+                    'event_name': 'Purchase',
+                    'event_time': int(time.time()),
+                    'event_id': event_id,
+                    'action_source': 'system_generated',
+                    'user_data': user_data,
+                    'custom_data': {
+                        'event_source': 'crm',
+                        'lead_event_source': 'Cenvora CRM Billing',
+                        'currency': inv.currency or 'INR',
+                        'value': float(Decimal(str(amount_paid or 0))),
+                    },
+                }],
+            )
+            capi_evt.status = 'sent'
+            capi_evt.attempts = (capi_evt.attempts or 0) + 1
+            capi_evt.response_trace_id = str(resp.get('fbtrace_id') or '')[:128]
+            capi_evt.sent_at = timezone.now()
+            capi_evt.save(update_fields=['status', 'attempts', 'response_trace_id', 'sent_at'])
+            sent += 1
+        except (MetaAPIError, ValueError) as exc:
+            capi_evt.status = 'failed'
+            capi_evt.attempts = (capi_evt.attempts or 0) + 1
+            capi_evt.error_message = str(exc)
+            capi_evt.save(update_fields=['status', 'attempts', 'error_message'])
+
+    return {'status': 'ok', 'sent': sent}

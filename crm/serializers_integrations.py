@@ -2,6 +2,8 @@ from rest_framework import serializers
 
 from crm.models import (
     MetaAdConnection,
+    MetaAdMediaAsset,
+    MetaAutomationRule,
     MetaConversionEvent,
     MetaCustomAudience,
     MetaLeadFormMapping,
@@ -185,6 +187,7 @@ class MetaCustomAudienceSerializer(serializers.ModelSerializer):
 
 class MetaManagedCampaignSerializer(serializers.ModelSerializer):
     page_name = serializers.CharField(source='connection.page_name', read_only=True, default='')
+    ad_account_id = serializers.CharField(source='connection.ad_account_id', read_only=True, default='')
 
     class Meta:
         model = MetaManagedCampaign
@@ -192,8 +195,12 @@ class MetaManagedCampaignSerializer(serializers.ModelSerializer):
             'id',
             'connection',
             'page_name',
+            'ad_account_id',
             'name',
             'goal',
+            'budget_mode',
+            'special_ad_categories',
+            'adsets_tree',
             'status',
             'daily_budget',
             'currency',
@@ -210,3 +217,44 @@ class MetaManagedCampaignSerializer(serializers.ModelSerializer):
             'created_at',
             'updated_at',
         ]
+
+
+class MetaAdMediaAssetSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = MetaAdMediaAsset
+        fields = [
+            'id',
+            'connection',
+            'media_type',
+            'filename',
+            'mime_type',
+            'file_size',
+            'meta_image_hash',
+            'meta_video_id',
+            'thumbnail_url',
+            'created_at',
+        ]
+        read_only_fields = ['id', 'connection', 'created_at']
+
+
+class MetaAutomationRuleSerializer(serializers.ModelSerializer):
+    page_name = serializers.CharField(source='connection.page_name', read_only=True, default='')
+
+    class Meta:
+        model = MetaAutomationRule
+        fields = [
+            'id',
+            'connection',
+            'page_name',
+            'name',
+            'metric',
+            'operator',
+            'threshold',
+            'min_spend_guard',
+            'action_type',
+            'is_active',
+            'last_triggered_at',
+            'trigger_count',
+            'created_at',
+        ]
+        read_only_fields = ['id', 'last_triggered_at', 'trigger_count', 'created_at']

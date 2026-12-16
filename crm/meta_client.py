@@ -446,20 +446,25 @@ def create_ad_campaign(
     name: str,
     objective: str = 'OUTCOME_LEADS',
     status: str = 'PAUSED',
+    special_ad_categories: list[str] | None = None,
+    daily_budget_paise: int | None = None,
 ) -> dict:
+    import json
+
     acct = ad_account_id if ad_account_id.startswith('act_') else f'act_{ad_account_id}'
-    return _graph_request(
-        'POST',
-        f'/{acct}/campaigns',
-        data={
-            'name': name[:200],
-            'objective': objective,
-            'status': status,
-            'special_ad_categories': '[]',
-            'is_adset_budget_sharing_enabled': 'false',
-            'access_token': user_token,
-        },
-    )
+    data = {
+        'name': name[:200],
+        'objective': objective,
+        'status': status,
+        'special_ad_categories': json.dumps(special_ad_categories or []),
+        'access_token': user_token,
+    }
+    if daily_budget_paise is not None:
+        data['daily_budget'] = str(int(daily_budget_paise))
+        data['bid_strategy'] = 'LOWEST_COST_WITHOUT_CAP'
+    else:
+        data['is_adset_budget_sharing_enabled'] = 'false'
+    return _graph_request('POST', f'/{acct}/campaigns', data=data)
 
 
 def create_ad_set(
@@ -467,11 +472,14 @@ def create_ad_set(
     user_token: str,
     campaign_id: str,
     name: str,
-    daily_budget_paise: int,
+    daily_budget_paise: int | None,
     targeting: dict,
     optimization_goal: str = 'LEAD_GENERATION',
     billing_event: str = 'IMPRESSIONS',
     page_id: str | None = None,
+    pixel_id: str | None = None,
+    custom_event_type: str | None = None,
+    bid_amount_paise: int | None = None,
     start_time: str | None = None,
     end_time: str | None = None,
     status: str = 'PAUSED',
@@ -484,19 +492,30 @@ def create_ad_set(
     data = {
         'name': name[:200],
         'campaign_id': campaign_id,
-        'daily_budget': str(int(daily_budget_paise)),
         'billing_event': billing_event,
         'optimization_goal': optimization_goal,
-        'bid_strategy': 'LOWEST_COST_WITHOUT_CAP',
         'targeting': json.dumps(safe_targeting),
         'status': status,
         'access_token': user_token,
     }
+    if daily_budget_paise is not None:
+        data['daily_budget'] = str(int(daily_budget_paise))
+    if bid_amount_paise:
+        data['bid_strategy'] = 'COST_CAP'
+        data['bid_amount'] = str(int(bid_amount_paise))
+    else:
+        data['bid_strategy'] = 'LOWEST_COST_WITHOUT_CAP'
+
     if optimization_goal == 'LINK_CLICKS':
         data['destination_type'] = 'WEBSITE'
     elif optimization_goal == 'LEAD_GENERATION':
         data['destination_type'] = 'ON_AD'
-    if page_id and optimization_goal == 'LEAD_GENERATION':
+    if pixel_id and custom_event_type:
+        data['promoted_object'] = json.dumps({
+            'pixel_id': pixel_id,
+            'custom_event_type': custom_event_type,
+        })
+    elif page_id and optimization_goal == 'LEAD_GENERATION':
         data['promoted_object'] = json.dumps({'page_id': page_id})
     if start_time:
         data['start_time'] = start_time
@@ -514,27 +533,64 @@ def create_ad_creative(
     headline: str,
     cta_type: str = 'GET_QUOTE',
     image_hash: str = '',
+    video_id: str = '',
+    carousel_cards: list[dict] | None = None,
     link_url: str = 'https://cenvora.co.in',
     lead_form_id: str = '',
 ) -> dict:
     import json
 
     acct = ad_account_id if ad_account_id.startswith('act_') else f'act_{ad_account_id}'
-    link_data = {
-        'message': message,
-        'name': headline[:200],
-        'link': link_url or 'https://cenvora.co.in',
-        'call_to_action': {'type': cta_type},
-    }
-    if image_hash:
-        link_data['image_hash'] = image_hash
+    cta_obj = {'type': cta_type}
     if lead_form_id:
-        link_data['call_to_action']['value'] = {'lead_gen_form_id': lead_form_id}
+        cta_obj['value'] = {'lead_gen_form_id': lead_form_id}
 
-    story_spec = {
-        'page_id': page_id,
-        'link_data': link_data,
-    }
+    if carousel_cards and len(carousel_cards) >= 2:
+        attachments = []
+        for card in carousel_cards[:5]:
+            att = {
+                'link': card.get('link') or link_url or 'https://cenvora.co.in',
+                'name': (card.get('headline') or headline)[:200],
+                'description': (card.get('description') or '')[:200],
+                'call_to_action': cta_obj,
+            }
+            if card.get('image_hash'):
+                att['image_hash'] = card['image_hash']
+            attachments.append(att)
+        story_spec = {
+            'page_id': page_id,
+            'link_data': {
+                'message': message,
+                'link': link_url or 'https://cenvora.co.in',
+                'child_attachments': attachments,
+            },
+        }
+    elif video_id:
+        video_data = {
+            'video_id': video_id,
+            'message': message,
+            'title': headline[:200],
+            'call_to_action': cta_obj,
+        }
+        if image_hash:
+            video_data['image_hash'] = image_hash
+        story_spec = {
+            'page_id': page_id,
+            'video_data': video_data,
+        }
+    else:
+        link_data = {
+            'message': message,
+            'name': headline[:200],
+            'link': link_url or 'https://cenvora.co.in',
+            'call_to_action': cta_obj,
+        }
+        if image_hash:
+            link_data['image_hash'] = image_hash
+        story_spec = {
+            'page_id': page_id,
+            'link_data': link_data,
+        }
     return _graph_request(
         'POST',
         f'/{acct}/adcreatives',
@@ -651,5 +707,50 @@ def search_targeting(user_token: str, search_type: str, query: str) -> list[dict
     if stype == 'adgeolocation':
         params['location_types'] = '["city","region","country"]'
     data = _graph_request('GET', '/search', params=params)
+    return data.get('data') or []
+
+
+def upload_ad_video(ad_account_id: str, user_token: str, file_bytes: bytes, filename: str) -> str:
+    """Upload an MP4/MOV video binary to Meta Ad Account and return its video ID."""
+    acct = ad_account_id if ad_account_id.startswith('act_') else f'act_{ad_account_id}'
+    resp = _graph_request(
+        'POST',
+        f'/{acct}/advideos',
+        data={'title': (filename or 'ad_video.mp4')[:150], 'access_token': user_token},
+        files={'source': (filename or 'ad_video.mp4', file_bytes)},
+    )
+    vid = str(resp.get('id') or '')
+    if not vid:
+        raise MetaAPIError('Meta did not return a video ID for the uploaded video.')
+    return vid
+
+
+def fetch_ad_sets(ad_account_id: str, user_token: str) -> list[dict]:
+    """Fetch Ad Sets for the 3-tab Ads Manager Grid."""
+    acct = ad_account_id if ad_account_id.startswith('act_') else f'act_{ad_account_id}'
+    data = _graph_request(
+        'GET',
+        f'/{acct}/adsets',
+        params={
+            'fields': 'id,name,campaign_id,status,effective_status,daily_budget,optimization_goal,start_time,end_time',
+            'limit': 100,
+            'access_token': user_token,
+        },
+    )
+    return data.get('data') or []
+
+
+def fetch_ads(ad_account_id: str, user_token: str) -> list[dict]:
+    """Fetch Ads for the 3-tab Ads Manager Grid."""
+    acct = ad_account_id if ad_account_id.startswith('act_') else f'act_{ad_account_id}'
+    data = _graph_request(
+        'GET',
+        f'/{acct}/ads',
+        params={
+            'fields': 'id,name,adset_id,campaign_id,status,effective_status,creative{id,title,body,thumbnail_url}',
+            'limit': 100,
+            'access_token': user_token,
+        },
+    )
     return data.get('data') or []
 

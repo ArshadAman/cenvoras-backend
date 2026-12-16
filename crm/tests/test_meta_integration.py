@@ -24,10 +24,14 @@ from crm.meta_client import (
 from crm.meta_crypto import decrypt_meta_token, encrypt_meta_token
 from crm.models import (
     ActivityLog,
+    AgencyInvoice,
+    AgencyPayment,
     Contact,
     Deal,
     MetaAdConnection,
     MetaAdInsightDaily,
+    MetaAdMediaAsset,
+    MetaAutomationRule,
     MetaConversionEvent,
     MetaCustomAudience,
     MetaLeadFormMapping,
@@ -40,8 +44,10 @@ from crm.serializers_integrations import MetaAdConnectionSerializer
 from crm.tasks_meta import (
     _parse_lead_fields,
     backfill_meta_form_leads_task,
+    evaluate_meta_automation_rules_task,
     process_meta_leadgen_event,
     sync_deal_stage_to_meta_task,
+    sync_invoice_payment_to_meta_capi_task,
 )
 from hr.models import Department
 from lead_ops.models import EmployeeGroup, Lead, LeadCampaign
@@ -494,3 +500,176 @@ class MetaWebhookAndOAuthTests(TestCase):
             )
         self.assertEqual(res.status_code, 201)
         self.assertEqual(res.json()['meta_audience_id'], 'aud_lal_1')
+
+    @patch('crm.views_integrations.create_ad')
+    @patch('crm.views_integrations.create_ad_creative')
+    @patch('crm.views_integrations.create_ad_set')
+    @patch('crm.views_integrations.create_ad_campaign')
+    def test_launch_studio_cbo_carousel_and_combined_cap(self, mock_cmp, mock_adset, mock_cr, mock_ad):
+        self.conn.ad_account_id = 'act_123456'
+        self.conn.max_daily_budget = 2000
+        self.conn.encrypted_user_token = encrypt_meta_token('user_tok_xyz')
+        self.conn.save()
+
+        mock_cmp.return_value = {'id': 'cmp_studio_1'}
+        mock_adset.return_value = {'id': 'aset_studio_1'}
+        mock_cr.return_value = {'id': 'cr_studio_1'}
+        mock_ad.return_value = {'id': 'ad_studio_1'}
+
+        self.client.force_authenticate(self.tenant)
+        with patch('crm.permissions.get_tenant_entitlements', return_value={'has_crm': True}):
+            res = self.client.post(
+                f'/api/crm/integrations/meta/connections/{self.conn.id}/launch-studio/',
+                {
+                    'idempotency_key': 'studio_key_1',
+                    'name': 'Full Studio Launch',
+                    'goal': 'leads',
+                    'budget_mode': 'CBO',
+                    'daily_budget': 1500,
+                    'adsets': [
+                        {
+                            'name': 'Mumbai Founders',
+                            'age_min': 24,
+                            'age_max': 50,
+                            'ads': [
+                                {
+                                    'name': 'Carousel Ad',
+                                    'headline': 'Scale Faster',
+                                    'message': 'Try Cenvora CRM free.',
+                                    'carousel_cards': [
+                                        {'headline': 'Card 1', 'image_hash': 'h1'},
+                                        {'headline': 'Card 2', 'image_hash': 'h2'},
+                                    ],
+                                }
+                            ],
+                        }
+                    ],
+                },
+                format='json',
+            )
+        self.assertEqual(res.status_code, 201)
+        self.assertEqual(res.json()['budget_mode'], 'CBO')
+        self.assertEqual(len(res.json()['adsets_tree']), 1)
+        mock_cr.assert_called_once()
+
+    def test_media_upload_rejects_invalid_mime(self):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        self.conn.ad_account_id = 'act_123456'
+        self.conn.save()
+        self.client.force_authenticate(self.tenant)
+        bad_file = SimpleUploadedFile('evil.exe', b'MZ...', content_type='application/x-msdownload')
+        with patch('crm.permissions.get_tenant_entitlements', return_value={'has_crm': True}):
+            res = self.client.post(
+                f'/api/crm/integrations/meta/connections/{self.conn.id}/media/',
+                {'file': bad_file},
+            )
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(MetaAdMediaAsset.objects.count(), 0)
+
+    @patch('crm.meta_client.update_campaign_or_adset')
+    def test_automation_rule_pauses_high_cpl_campaign(self, mock_upd):
+        from django.utils import timezone
+
+        self.conn.ad_account_id = 'act_123456'
+        self.conn.encrypted_user_token = encrypt_meta_token('user_tok_xyz')
+        self.conn.save()
+        MetaAdInsightDaily.objects.create(
+            tenant=self.tenant,
+            connection=self.conn,
+            date=timezone.now().date(),
+            meta_campaign_id='cmp_bad',
+            meta_campaign_name='Expensive Ad',
+            spend=2000,
+            leads_count=2,  # CPL = 1000 > 500
+        )
+        rule = MetaAutomationRule.objects.create(
+            tenant=self.tenant,
+            connection=self.conn,
+            name='Pause High CPL',
+            metric='cpl',
+            operator='gt',
+            threshold=500,
+            min_spend_guard=500,
+            action_type='pause_adset',
+        )
+        res = evaluate_meta_automation_rules_task()
+        self.assertEqual(res['triggered'], 1)
+        mock_upd.assert_called_once_with('cmp_bad', 'user_tok_xyz', status='PAUSED')
+        rule.refresh_from_db()
+        self.assertEqual(rule.trigger_count, 1)
+
+    def test_convert_lead_preserves_meta_attribution_and_cash_roas(self):
+        from django.utils import timezone
+
+        pipeline = Pipeline.objects.create(tenant=self.tenant, name='Default Sales', is_default=True)
+        PipelineStage.objects.create(pipeline=pipeline, name='Qualification', order=1)
+        won_stage = PipelineStage.objects.create(pipeline=pipeline, name='Closed Won', order=2, is_won=True)
+
+        lead = Lead.objects.create(
+            tenant=self.tenant,
+            campaign=self.campaign,
+            name='Neha Kapoor',
+            phone='+91 9811122334',
+            email='neha@example.com',
+            source='meta_ads',
+            metadata={
+                'source': 'meta_ads',
+                'campaign_id': 'cmp_123',
+                'campaign_name': 'Diwali Meta Ads',
+                'ad_id': 'ad_456',
+                'leadgen_id': 'lg_789',
+            },
+        )
+        self.client.force_authenticate(self.tenant)
+        with patch('crm.permissions.get_tenant_entitlements', return_value={'has_crm': True}):
+            conv = self.client.post(
+                f'/api/crm/leads/{lead.id}/convert/',
+                {'create_deal': True, 'deal_value': 25000},
+                format='json',
+            )
+        self.assertEqual(conv.status_code, 201)
+        deal = Deal.objects.get(id=conv.json()['deal_id'])
+        contact = Contact.objects.get(id=conv.json()['contact_id'])
+        self.assertEqual(deal.custom_data['meta_ads']['campaign_id'], 'cmp_123')
+        self.assertEqual(contact.custom_data['meta_ads']['leadgen_id'], 'lg_789')
+
+        # Record payment and verify Cash ROAS + CAPI Purchase
+        deal.stage = won_stage
+        deal.save()
+        inv = AgencyInvoice.objects.create(
+            tenant=self.tenant,
+            invoice_number='INV-META-1',
+            deal=deal,
+            contact=contact,
+            total_amount=25000,
+            balance_due=25000,
+        )
+        AgencyPayment.objects.create(
+            tenant=self.tenant,
+            invoice=inv,
+            amount=10000,
+            payment_date=timezone.now().date(),
+            method='upi',
+        )
+        MetaAdInsightDaily.objects.create(
+            tenant=self.tenant,
+            connection=self.conn,
+            date=timezone.now().date(),
+            meta_campaign_id='cmp_123',
+            spend=2000,
+            leads_count=5,
+        )
+        with patch('crm.permissions.get_tenant_entitlements', return_value={'has_crm': True}):
+            summary = self.client.get('/api/crm/integrations/meta/insights/?days=30').json()
+        self.assertEqual(summary['roas'], 12.5)
+        self.assertEqual(summary['collected_revenue'], 10000.0)
+        self.assertEqual(summary['cash_roas'], 5.0)
+
+        self.conn.dataset_pixel_id = '999888777'
+        self.conn.encrypted_user_token = encrypt_meta_token('user_tok_xyz')
+        self.conn.save()
+        with patch('crm.tasks_meta.send_capi_events', return_value={'fbtrace_id': 'tr_pay_1'}) as mock_capi:
+            res = sync_invoice_payment_to_meta_capi_task(str(inv.id), '10000', 1)
+        self.assertEqual(res['sent'], 1)
+        mock_capi.assert_called_once()

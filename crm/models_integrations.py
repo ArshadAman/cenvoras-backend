@@ -406,6 +406,9 @@ class MetaManagedCampaign(models.Model):
     meta_creative_id = models.CharField(max_length=64, blank=True, default='')
     meta_ad_id = models.CharField(max_length=64, blank=True, default='')
     meta_form_id = models.CharField(max_length=64, blank=True, default='')
+    budget_mode = models.CharField(max_length=8, default='ABO')
+    special_ad_categories = models.JSONField(default=list, blank=True)
+    adsets_tree = models.JSONField(default=list, blank=True)
     targeting_summary = models.JSONField(default=dict, blank=True)
     creative_preview = models.JSONField(default=dict, blank=True)
     error_message = models.TextField(blank=True, default='')
@@ -420,4 +423,87 @@ class MetaManagedCampaign(models.Model):
 
     def __str__(self):
         return f"MetaManagedCampaign({self.name}, {self.status})"
+
+
+class MetaAdMediaAsset(models.Model):
+    """Reusable uploaded image or video creative asset stored for a Meta Ad Account."""
+
+    MEDIA_TYPES = [
+        ('image', 'Image'),
+        ('video', 'Video'),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='crm_meta_media_assets',
+    )
+    connection = models.ForeignKey(
+        MetaAdConnection,
+        on_delete=models.CASCADE,
+        related_name='media_assets',
+    )
+    media_type = models.CharField(max_length=10, choices=MEDIA_TYPES, default='image')
+    filename = models.CharField(max_length=255)
+    mime_type = models.CharField(max_length=100, blank=True, default='')
+    file_size = models.PositiveBigIntegerField(default=0)
+    meta_image_hash = models.CharField(max_length=128, blank=True, default='')
+    meta_video_id = models.CharField(max_length=64, blank=True, default='')
+    thumbnail_url = models.URLField(max_length=500, blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f"MetaAdMediaAsset({self.media_type}:{self.filename})"
+
+
+class MetaAutomationRule(models.Model):
+    """Automated spend-protection or scaling rule evaluated periodically against Meta Insights."""
+
+    METRIC_CHOICES = [
+        ('cpl', 'Cost Per Lead (INR)'),
+        ('spend', 'Daily Spend (INR)'),
+        ('ctr', 'CTR (%)'),
+        ('roas', 'ROAS (x)'),
+    ]
+    OPERATOR_CHOICES = [
+        ('gt', 'Greater Than'),
+        ('lt', 'Less Than'),
+    ]
+    ACTION_CHOICES = [
+        ('pause_adset', 'Pause Ad Set / Campaign'),
+        ('notify_only', 'Log Alert Only'),
+        ('boost_budget_20', 'Increase Daily Budget +20%'),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='crm_meta_automation_rules',
+    )
+    connection = models.ForeignKey(
+        MetaAdConnection,
+        on_delete=models.CASCADE,
+        related_name='automation_rules',
+    )
+    name = models.CharField(max_length=200)
+    metric = models.CharField(max_length=15, choices=METRIC_CHOICES, default='cpl')
+    operator = models.CharField(max_length=5, choices=OPERATOR_CHOICES, default='gt')
+    threshold = models.DecimalField(max_digits=12, decimal_places=2)
+    min_spend_guard = models.DecimalField(max_digits=12, decimal_places=2, default=500)
+    action_type = models.CharField(max_length=20, choices=ACTION_CHOICES, default='pause_adset')
+    is_active = models.BooleanField(default=True)
+    last_triggered_at = models.DateTimeField(null=True, blank=True)
+    trigger_count = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f"MetaAutomationRule({self.name}, {self.metric} {self.operator} {self.threshold})"
 

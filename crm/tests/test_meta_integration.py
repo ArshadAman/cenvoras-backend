@@ -673,3 +673,10 @@ class MetaWebhookAndOAuthTests(TestCase):
             res = sync_invoice_payment_to_meta_capi_task(str(inv.id), '10000', 1)
         self.assertEqual(res['sent'], 1)
         mock_capi.assert_called_once()
+
+        with patch('crm.permissions.get_tenant_entitlements', return_value={'has_crm': True}):
+            dash = self.client.get('/api/crm/analytics/overview/?range=30d')
+        self.assertEqual(dash.status_code, 200)
+        dash_json = dash.json()
+        self.assertTrue(dash_json['meta_ads_roi']['has_connection'])
+        self.assertEqual(dash_json['meta_ads_roi']['cash_roas'], 5.0)

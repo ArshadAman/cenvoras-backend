@@ -1,7 +1,7 @@
 from datetime import timedelta
 from decimal import Decimal
 
-from django.db.models import Count, Q, Sum
+from django.db.models import Count, DecimalField, Q, Sum, Value
 from django.db.models.functions import Coalesce, TruncMonth
 from django.utils import timezone
 from rest_framework.response import Response
@@ -59,11 +59,14 @@ def _build_meta_ads_roi(tenant, start_date):
     )
     return {
         'has_connection': True,
+        'has_data': True,
         'spend': round(spend, 2),
         'leads': leads,
         'won_revenue': round(won_rev, 2),
         'pipeline_roas': round(won_rev / spend, 2) if spend > 0 else 0.0,
+        'won_roas': round(won_rev / spend, 2) if spend > 0 else 0.0,
         'collected_revenue': round(collected_rev, 2),
+        'cash_collected': round(collected_rev, 2),
         'cash_roas': round(collected_rev / spend, 2) if spend > 0 else 0.0,
     }
 
@@ -207,7 +210,7 @@ class CRMSmartDashboardAPIView(APIView):
                     'paid_total': float(inv_agg['paid_total']),
                     'outstanding_total': float(inv_agg['outstanding_total']),
                 },
-                'meta_ads_roi': _build_meta_ads_roi(tenant, start_date),
+                'meta_ads_roi': _build_meta_ads_roi(tenant, cutoff),
             }
 
         if refresh:

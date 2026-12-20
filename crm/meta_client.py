@@ -645,6 +645,19 @@ def delete_meta_object(object_id: str, user_token: str) -> dict:
     return _graph_request('DELETE', f'/{object_id}', params={'access_token': user_token})
 
 
+def get_ad_account_health(ad_account_id: str, user_token: str) -> dict:
+    """Check Meta Ad Account billing & status (1=Active, 2=Disabled, 3=Unsettled)."""
+    acct = ad_account_id if ad_account_id.startswith('act_') else f'act_{ad_account_id}'
+    return _graph_request(
+        'GET',
+        f'/{acct}',
+        params={
+            'fields': 'account_status,disable_reason,funding_source_details',
+            'access_token': user_token,
+        },
+    )
+
+
 def create_lookalike_audience(
     ad_account_id: str,
     user_token: str,

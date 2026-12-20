@@ -536,6 +536,7 @@ class MetaWebhookAndOAuthTests(TestCase):
                                     'name': 'Carousel Ad',
                                     'headline': 'Scale Faster',
                                     'message': 'Try Cenvora CRM free.',
+                                    'lead_form_id': 'form_123',
                                     'carousel_cards': [
                                         {'headline': 'Card 1', 'image_hash': 'h1'},
                                         {'headline': 'Card 2', 'image_hash': 'h2'},

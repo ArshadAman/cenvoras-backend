@@ -38,6 +38,7 @@ from crm.meta_client import (
     fetch_me,
     fetch_page_lead_forms,
     fetch_pages,
+    get_ad_account_health,
     get_meta_config,
     search_targeting,
     subscribe_page_leadgen,
@@ -536,7 +537,23 @@ class MetaAdConnectionViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_201_CREATED,
             )
         except (MetaAPIError, MetaCircuitOpenError, ValueError) as exc:
-            return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+            err_payload = {'detail': str(exc)}
+            if new_status == 'ACTIVE' and conn.ad_account_id:
+                try:
+                    health = get_ad_account_health(conn.ad_account_id, user_token)
+                    acct_status = health.get('account_status')
+                    has_funding = bool(health.get('funding_source_details'))
+                    if (acct_status is not None and acct_status != 1) or not has_funding:
+                        clean_act = str(conn.ad_account_id).replace('act_', '')
+                        err_payload['billing_issue'] = True
+                        err_payload['billing_url'] = f'https://adsmanager.facebook.com/adsmanager/manage/billing?act={clean_act}'
+                        if not has_funding:
+                            err_payload['detail'] = f"{err_payload['detail']} (No active payment method found on Ad Account — add billing in Meta Ads Manager.)"
+                        elif acct_status == 3:
+                            err_payload['detail'] = f"{err_payload['detail']} (Ad Account has an unsettled balance — pay in Meta Billing to go live.)"
+                except Exception:
+                    pass
+            return Response(err_payload, status=status.HTTP_400_BAD_REQUEST)
 
     @action(detail=True, methods=['post'], url_path='launch-campaign')
     def launch_campaign(self, request, pk=None):
@@ -783,7 +800,23 @@ class MetaAdConnectionViewSet(viewsets.ModelViewSet):
                 )
             return Response(MetaAdMediaAssetSerializer(asset).data, status=status.HTTP_201_CREATED)
         except (MetaAPIError, MetaCircuitOpenError, ValueError) as exc:
-            return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+            err_payload = {'detail': str(exc)}
+            if new_status == 'ACTIVE' and conn.ad_account_id:
+                try:
+                    health = get_ad_account_health(conn.ad_account_id, user_token)
+                    acct_status = health.get('account_status')
+                    has_funding = bool(health.get('funding_source_details'))
+                    if (acct_status is not None and acct_status != 1) or not has_funding:
+                        clean_act = str(conn.ad_account_id).replace('act_', '')
+                        err_payload['billing_issue'] = True
+                        err_payload['billing_url'] = f'https://adsmanager.facebook.com/adsmanager/manage/billing?act={clean_act}'
+                        if not has_funding:
+                            err_payload['detail'] = f"{err_payload['detail']} (No active payment method found on Ad Account — add billing in Meta Ads Manager.)"
+                        elif acct_status == 3:
+                            err_payload['detail'] = f"{err_payload['detail']} (Ad Account has an unsettled balance — pay in Meta Billing to go live.)"
+                except Exception:
+                    pass
+            return Response(err_payload, status=status.HTTP_400_BAD_REQUEST)
 
     @action(detail=True, methods=['post'], url_path='launch-studio')
     def launch_studio(self, request, pk=None):
@@ -813,6 +846,27 @@ class MetaAdConnectionViewSet(viewsets.ModelViewSet):
         if not name or not isinstance(adsets_input, list) or len(adsets_input) == 0:
             cache.delete(lock_key)
             return Response({'detail': 'Campaign name and at least 1 Ad Set are required.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        # Pre-flight validation per Meta Marketing API rules (avoid creating & rolling back orphan campaigns).
+        for aset in adsets_input:
+            for ad_item in aset.get('ads') or []:
+                if goal == 'leads' and not str(ad_item.get('lead_form_id') or '').strip():
+                    cache.delete(lock_key)
+                    return Response(
+                        {'detail': 'Leads campaigns require an Instant Lead Form. Select or create one in Step 3 before launching.'},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                has_media = bool(
+                    str(ad_item.get('image_hash') or '').strip()
+                    or str(ad_item.get('video_id') or '').strip()
+                    or (isinstance(ad_item.get('carousel_cards'), list) and len(ad_item.get('carousel_cards')) >= 2)
+                )
+                if not has_media:
+                    cache.delete(lock_key)
+                    return Response(
+                        {'detail': 'Please upload or select an image/video creative in Step 3 before launching.'},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
 
         try:
             if budget_mode == 'CBO':
@@ -1235,7 +1289,23 @@ class MetaCustomAudienceViewSet(viewsets.ReadOnlyModelViewSet):
             )
             return Response(MetaCustomAudienceSerializer(lal).data, status=status.HTTP_201_CREATED)
         except (MetaAPIError, MetaCircuitOpenError, ValueError) as exc:
-            return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+            err_payload = {'detail': str(exc)}
+            if new_status == 'ACTIVE' and conn.ad_account_id:
+                try:
+                    health = get_ad_account_health(conn.ad_account_id, user_token)
+                    acct_status = health.get('account_status')
+                    has_funding = bool(health.get('funding_source_details'))
+                    if (acct_status is not None and acct_status != 1) or not has_funding:
+                        clean_act = str(conn.ad_account_id).replace('act_', '')
+                        err_payload['billing_issue'] = True
+                        err_payload['billing_url'] = f'https://adsmanager.facebook.com/adsmanager/manage/billing?act={clean_act}'
+                        if not has_funding:
+                            err_payload['detail'] = f"{err_payload['detail']} (No active payment method found on Ad Account — add billing in Meta Ads Manager.)"
+                        elif acct_status == 3:
+                            err_payload['detail'] = f"{err_payload['detail']} (Ad Account has an unsettled balance — pay in Meta Billing to go live.)"
+                except Exception:
+                    pass
+            return Response(err_payload, status=status.HTTP_400_BAD_REQUEST)
 
 
 class MetaManagedCampaignListAPIView(APIView):
@@ -1310,7 +1380,23 @@ class MetaCampaignControlAPIView(APIView):
             if budget_paise is not None and managed and managed.meta_adset_id:
                 update_campaign_or_adset(managed.meta_adset_id, user_token, daily_budget_paise=budget_paise)
         except (MetaAPIError, MetaCircuitOpenError, ValueError) as exc:
-            return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+            err_payload = {'detail': str(exc)}
+            if new_status == 'ACTIVE' and conn.ad_account_id:
+                try:
+                    health = get_ad_account_health(conn.ad_account_id, user_token)
+                    acct_status = health.get('account_status')
+                    has_funding = bool(health.get('funding_source_details'))
+                    if (acct_status is not None and acct_status != 1) or not has_funding:
+                        clean_act = str(conn.ad_account_id).replace('act_', '')
+                        err_payload['billing_issue'] = True
+                        err_payload['billing_url'] = f'https://adsmanager.facebook.com/adsmanager/manage/billing?act={clean_act}'
+                        if not has_funding:
+                            err_payload['detail'] = f"{err_payload['detail']} (No active payment method found on Ad Account — add billing in Meta Ads Manager.)"
+                        elif acct_status == 3:
+                            err_payload['detail'] = f"{err_payload['detail']} (Ad Account has an unsettled balance — pay in Meta Billing to go live.)"
+                except Exception:
+                    pass
+            return Response(err_payload, status=status.HTTP_400_BAD_REQUEST)
 
         if managed:
             if new_status:
@@ -1364,7 +1450,23 @@ class MetaCampaignDuplicateAPIView(APIView):
             )
             return Response(MetaManagedCampaignSerializer(clone).data, status=status.HTTP_201_CREATED)
         except (MetaAPIError, MetaCircuitOpenError, ValueError) as exc:
-            return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+            err_payload = {'detail': str(exc)}
+            if new_status == 'ACTIVE' and conn.ad_account_id:
+                try:
+                    health = get_ad_account_health(conn.ad_account_id, user_token)
+                    acct_status = health.get('account_status')
+                    has_funding = bool(health.get('funding_source_details'))
+                    if (acct_status is not None and acct_status != 1) or not has_funding:
+                        clean_act = str(conn.ad_account_id).replace('act_', '')
+                        err_payload['billing_issue'] = True
+                        err_payload['billing_url'] = f'https://adsmanager.facebook.com/adsmanager/manage/billing?act={clean_act}'
+                        if not has_funding:
+                            err_payload['detail'] = f"{err_payload['detail']} (No active payment method found on Ad Account — add billing in Meta Ads Manager.)"
+                        elif acct_status == 3:
+                            err_payload['detail'] = f"{err_payload['detail']} (Ad Account has an unsettled balance — pay in Meta Billing to go live.)"
+                except Exception:
+                    pass
+            return Response(err_payload, status=status.HTTP_400_BAD_REQUEST)
 
 
 class MetaAdLevelInsightsAPIView(APIView):

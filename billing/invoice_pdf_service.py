@@ -787,7 +787,67 @@ def generate_invoice_pdf(invoice_obj, tenant, document_type='invoice', template_
     # Keep footer and summary block together
     footer_block = []
     footer_block.append(totals_composite_table)
-    footer_block.append(Spacer(1, 6 * mm))
+    footer_block.append(Spacer(1, 4 * mm))
+
+    # Statutory CGST Rule 48(4) e-Invoice (IRN / Ack / Signed QR) & e-Way Bill block
+    if document_type == 'invoice' and hasattr(invoice_obj, 'e_invoices'):
+        try:
+            active_einv = invoice_obj.e_invoices.filter(status='generated').order_by('-created_at').first()
+            active_ewb = (
+                invoice_obj.eway_bills.filter(status='generated').order_by('-created_at').first()
+                if hasattr(invoice_obj, 'eway_bills') else None
+            )
+            if active_einv or active_ewb:
+                from reportlab.graphics.barcode.qr import QrCodeWidget
+                from reportlab.graphics.shapes import Drawing
+
+                lines = []
+                if active_einv:
+                    demo_tag = ' <font color="#b45309"><b>[SANDBOX]</b></font>' if active_einv.is_demo else ''
+                    lines.append(f'<b>e-Invoice Details{demo_tag}</b>')
+                    if active_einv.irn:
+                        lines.append(f'<b>IRN:</b> {active_einv.irn}')
+                    ack_dt = active_einv.ack_date.strftime('%d/%m/%Y %H:%M:%S') if active_einv.ack_date else '—'
+                    lines.append(f'<b>Ack No:</b> {active_einv.ack_number or "—"} &nbsp;&nbsp; <b>Ack Date:</b> {ack_dt}')
+                if active_ewb:
+                    valid_str = active_ewb.valid_until.strftime('%d/%m/%Y %H:%M') if active_ewb.valid_until else '—'
+                    lines.append(
+                        f'<b>e-Way Bill No:</b> {active_ewb.eway_bill_number or "—"} '
+                        f'&nbsp;&nbsp; <b>Vehicle:</b> {active_ewb.vehicle_number or "Part-A"} '
+                        f'&nbsp;&nbsp; <b>Valid Until:</b> {valid_str}'
+                    )
+
+                qr_cell = ''
+                if active_einv and active_einv.qr_code_data:
+                    qr_widget = QrCodeWidget(active_einv.qr_code_data)
+                    bounds = qr_widget.getBounds()
+                    qw = bounds[2] - bounds[0]
+                    qh = bounds[3] - bounds[1]
+                    size = 24 * mm
+                    d = Drawing(size, size, transform=[size / qw, 0, 0, size / qh, 0, 0])
+                    d.add(qr_widget)
+                    qr_cell = d
+
+                stat_table = Table(
+                    [[Paragraph('<br/>'.join(lines), small_muted), qr_cell]],
+                    colWidths=[160 * mm, 30 * mm],
+                )
+                stat_table.setStyle(TableStyle([
+                    ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+                    ('ALIGN', (1, 0), (1, 0), 'RIGHT'),
+                    ('BOX', (0, 0), (-1, -1), 0.5, colors.HexColor('#cbd5e1')),
+                    ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#f8fafc')),
+                    ('LEFTPADDING', (0, 0), (-1, -1), 3 * mm),
+                    ('RIGHTPADDING', (0, 0), (-1, -1), 3 * mm),
+                    ('TOPPADDING', (0, 0), (-1, -1), 2 * mm),
+                    ('BOTTOMPADDING', (0, 0), (-1, -1), 2 * mm),
+                ]))
+                footer_block.append(stat_table)
+                footer_block.append(Spacer(1, 4 * mm))
+        except Exception:
+            pass
+
+    footer_block.append(Spacer(1, 2 * mm))
 
     # Signatory Block
     sig_text = (

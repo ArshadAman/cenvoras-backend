@@ -33,6 +33,25 @@ NIC_ERROR_MAP: dict[str, tuple[str, str]] = {
 }
 
 
+def _lookup_cached_error_desc(code: str) -> str:
+    """Enrich unknown NIC codes using the cached PeriOne geterrorlist response when available."""
+    try:
+        from django.core.cache import cache
+        cached = cache.get('perione:eway:error_list')
+        if not isinstance(cached, dict):
+            return ''
+        items = cached.get('data') or cached.get('errorCodes') or cached.get('errors') or []
+        if isinstance(items, dict):
+            return str(items.get(code) or '')
+        if isinstance(items, list):
+            for entry in items:
+                if isinstance(entry, dict) and str(entry.get('errorCode') or entry.get('code') or '') == code:
+                    return str(entry.get('errorDesc') or entry.get('message') or '')
+    except Exception:
+        pass
+    return ''
+
+
 def map_nic_errors(raw: Any, default_message: str = 'PeriOne/NIC request failed.') -> list[dict[str, str]]:
     """Normalize PeriOne/NIC error payloads into [{ code, field, message }]."""
     errors: list[dict[str, str]] = []
@@ -44,7 +63,7 @@ def map_nic_errors(raw: Any, default_message: str = 'PeriOne/NIC request failed.
     if isinstance(err_details, list):
         for item in err_details:
             code = str(item.get('ErrorCode') or 'NIC_ERROR')
-            field, friendly = NIC_ERROR_MAP.get(code, ('', str(item.get('ErrorMessage') or default_message)))
+            field, friendly = NIC_ERROR_MAP.get(code, ('', str(item.get('ErrorMessage') or _lookup_cached_error_desc(code) or default_message)))
             errors.append({'code': f'NIC_{code}', 'field': field, 'message': friendly})
 
     # Format B: E-Way Bill errorCodes comma-separated string inside error.message or errorCodes
@@ -56,7 +75,7 @@ def map_nic_errors(raw: Any, default_message: str = 'PeriOne/NIC request failed.
                 code = part.strip()
                 if not code:
                     continue
-                field, friendly = NIC_ERROR_MAP.get(code, ('', default_message))
+                field, friendly = NIC_ERROR_MAP.get(code, ('', _lookup_cached_error_desc(code) or default_message))
                 errors.append({'code': f'NIC_{code}', 'field': field, 'message': friendly})
 
     # Format C: plain message fallback

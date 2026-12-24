@@ -54,10 +54,13 @@ def validate_eway_payload(payload: dict[str, Any]) -> None:
 
     vehicle_no = str(payload.get('vehicleNo') or '').strip().upper()
     trans_id = str(payload.get('transporterId') or '').strip().upper()
+    trans_doc_no = str(payload.get('transDocNo') or '').strip()
     if trans_mode == '1' and vehicle_no and not VEHICLE_NO_RE.match(vehicle_no.replace(' ', '').replace('-', '')):
         _add(errors, 'vehicle_no', 'INVALID_VEHICLE_NO', 'Vehicle number format is invalid (example: KA01AB1234).')
     if trans_mode == '1' and not vehicle_no and not trans_id:
         _add(errors, 'vehicle_no', 'MISSING_PART_B', 'Provide either Vehicle Number (Part-B) or Transporter ID for Road transport.')
+    if trans_mode in ('2', '3', '4') and not trans_doc_no:
+        _add(errors, 'trans_doc_no', 'MISSING_TRANS_DOC', 'Transporter document number is required for Rail, Air, or Ship transport.')
 
     items = payload.get('itemList') or []
     if not items:
@@ -85,6 +88,11 @@ def validate_einvoice_payload(payload: dict[str, Any]) -> None:
     if not PINCODE_RE.match(str(buyer.get('Pin') or '').strip()):
         _add(errors, 'to_pincode', 'INVALID_PINCODE', 'Buyer pincode must be a valid 6-digit Indian pincode.')
 
+    val_dtls = payload.get('ValDtls') or {}
+    for req_key in ('AssVal', 'CgstVal', 'SgstVal', 'IgstVal', 'TotInvVal'):
+        if req_key not in val_dtls:
+            _add(errors, f'ValDtls.{req_key}', 'MISSING_VAL_DTLS', f'e-Invoice ValDtls.{req_key} is required by NIC IRP V1.03.')
+
     items = payload.get('ItemList') or []
     if not items:
         _add(errors, 'items', 'EMPTY_ITEMS', 'At least one line item is required.')
@@ -92,6 +100,11 @@ def validate_einvoice_payload(payload: dict[str, Any]) -> None:
         hsn = str(item.get('HsnCd') or '').strip()
         if not HSN_RE.match(hsn):
             _add(errors, f'items[{idx - 1}].hsn_code', 'INVALID_HSN', f'Line item #{idx} requires a valid 4–8 digit HSN code.')
+        if item.get('IsServc') not in ('Y', 'N'):
+            _add(errors, f'items[{idx - 1}].is_servc', 'INVALID_IS_SERVC', f'Line item #{idx} requires IsServc ("Y" or "N").')
+        for item_key in ('AssAmt', 'TotItemVal'):
+            if item_key not in item:
+                _add(errors, f'items[{idx - 1}].{item_key}', 'MISSING_ITEM_FIELD', f'Line item #{idx} is missing {item_key}.')
 
     if errors:
         raise PreFlightValidationError(errors)

@@ -13,7 +13,8 @@ from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
-from billing.models import SalesInvoice
+from billing.models import PurchaseBill, SalesInvoice
+from billing.models_returns import CreditNote, DebitNote
 from billing.models_sidecar import DeliveryChallan, EInvoice, EWayBill
 from inventory.models import StockTransfer
 
@@ -65,6 +66,9 @@ def _serialize_ewb(ewb: EWayBill) -> dict:
         'invoice_id': str(ewb.invoice_id) if ewb.invoice_id else None,
         'delivery_challan_id': str(ewb.delivery_challan_id) if ewb.delivery_challan_id else None,
         'stock_transfer_id': str(ewb.stock_transfer_id) if ewb.stock_transfer_id else None,
+        'credit_note_id': str(ewb.credit_note_id) if ewb.credit_note_id else None,
+        'debit_note_id': str(ewb.debit_note_id) if ewb.debit_note_id else None,
+        'purchase_bill_id': str(ewb.purchase_bill_id) if ewb.purchase_bill_id else None,
         'vehicle_number': ewb.vehicle_number,
         'vehicle_type': ewb.vehicle_type,
         'trans_mode': ewb.trans_mode,
@@ -207,12 +211,19 @@ def document_compliance_status_view(request):
     tenant = _get_tenant(request.user)
     doc_type = (request.query_params.get('doc_type') or '').upper()
     doc_id = request.query_params.get('doc_id') or ''
-    if doc_type not in ('INV', 'CHL', 'TRF') or not doc_id:
-        return _error(rid, [{'code': 'INVALID_PARAMS', 'field': '', 'message': 'doc_type (INV|CHL|TRF) and doc_id are required.'}], 400)
+    if doc_type not in ('INV', 'CHL', 'TRF', 'CRN', 'DBN', 'PB') or not doc_id:
+        return _error(rid, [{'code': 'INVALID_PARAMS', 'field': '', 'message': 'doc_type (INV|CHL|TRF|CRN|DBN|PB) and doc_id are required.'}], 400)
 
     try:
         doc = _load_document(tenant, doc_type, doc_id)
-    except (SalesInvoice.DoesNotExist, DeliveryChallan.DoesNotExist, StockTransfer.DoesNotExist):
+    except (
+        SalesInvoice.DoesNotExist,
+        DeliveryChallan.DoesNotExist,
+        StockTransfer.DoesNotExist,
+        CreditNote.DoesNotExist,
+        DebitNote.DoesNotExist,
+        PurchaseBill.DoesNotExist,
+    ):
         return _error(rid, [{'code': 'NOT_FOUND', 'field': '', 'message': 'Source document not found.'}], 404)
 
     gw = PeriOneGateway(tenant, request_id=rid)
@@ -236,6 +247,36 @@ def document_compliance_status_view(request):
             'total_amount': float(getattr(doc, 'total_amount', 0) or 0),
             'is_b2b': False,
             'doc_number': doc.challan_number,
+        }
+    elif doc_type == 'CRN':
+        ewb = EWayBill.objects.filter(created_by=tenant, credit_note_id=doc_id).order_by('-created_at').first()
+        einv = EInvoice.objects.filter(created_by=tenant, credit_note_id=doc_id).order_by('-created_at').first()
+        defaults = {
+            'from_pincode': getattr(getattr(doc, 'customer', None), 'pincode', '') or '',
+            'to_pincode': getattr(getattr(doc, 'warehouse', None), 'pincode', '') or getattr(tenant, 'pincode', '') or '',
+            'total_amount': float(getattr(doc, 'total_amount', 0) or 0),
+            'is_b2b': bool(getattr(getattr(doc, 'customer', None), 'gstin', '')),
+            'doc_number': doc.credit_note_number,
+        }
+    elif doc_type == 'DBN':
+        ewb = EWayBill.objects.filter(created_by=tenant, debit_note_id=doc_id).order_by('-created_at').first()
+        einv = EInvoice.objects.filter(created_by=tenant, debit_note_id=doc_id).order_by('-created_at').first()
+        defaults = {
+            'from_pincode': getattr(getattr(doc, 'warehouse', None), 'pincode', '') or getattr(tenant, 'pincode', '') or '',
+            'to_pincode': '',
+            'total_amount': float(getattr(doc, 'total_amount', 0) or 0),
+            'is_b2b': bool(getattr(doc, 'vendor_gstin', '')),
+            'doc_number': doc.debit_note_number,
+        }
+    elif doc_type == 'PB':
+        ewb = EWayBill.objects.filter(created_by=tenant, purchase_bill_id=doc_id).order_by('-created_at').first()
+        einv = None
+        defaults = {
+            'from_pincode': getattr(getattr(doc, 'vendor', None), 'pincode', '') or '',
+            'to_pincode': getattr(getattr(doc, 'warehouse', None), 'pincode', '') or getattr(tenant, 'pincode', '') or '',
+            'total_amount': float(getattr(doc, 'total_amount', 0) or 0),
+            'is_b2b': False,
+            'doc_number': getattr(doc, 'bill_number', '') or str(doc_id)[:16],
         }
     else:
         ewb = EWayBill.objects.filter(created_by=tenant, stock_transfer_id=doc_id).order_by('-created_at').first()
@@ -329,11 +370,21 @@ def save_eway_bill_draft_view(request):
             invoice_id=request.data.get('invoice_id'),
             challan_id=request.data.get('challan_id') or request.data.get('delivery_challan_id'),
             transfer_id=request.data.get('transfer_id') or request.data.get('stock_transfer_id'),
+            credit_note_id=request.data.get('credit_note_id'),
+            debit_note_id=request.data.get('debit_note_id'),
+            purchase_bill_id=request.data.get('purchase_bill_id'),
             data=request.data,
             expected_version=request.data.get('version'),
         )
         return _finalize(Response(_serialize_ewb(ewb)), rid)
-    except (SalesInvoice.DoesNotExist, DeliveryChallan.DoesNotExist, StockTransfer.DoesNotExist):
+    except (
+        SalesInvoice.DoesNotExist,
+        DeliveryChallan.DoesNotExist,
+        StockTransfer.DoesNotExist,
+        CreditNote.DoesNotExist,
+        DebitNote.DoesNotExist,
+        PurchaseBill.DoesNotExist,
+    ):
         return _error(rid, [{'code': 'NOT_FOUND', 'field': '', 'message': 'Source document not found.'}], 404)
     except (OptimisticLockError, ConflictError) as exc:
         return _error(rid, [{'code': 'CONFLICT', 'field': '', 'message': str(exc)}], status.HTTP_409_CONFLICT)
@@ -352,6 +403,9 @@ def generate_eway_bill_view(request):
             invoice_id=request.data.get('invoice_id'),
             challan_id=request.data.get('challan_id') or request.data.get('delivery_challan_id'),
             transfer_id=request.data.get('transfer_id') or request.data.get('stock_transfer_id'),
+            credit_note_id=request.data.get('credit_note_id'),
+            debit_note_id=request.data.get('debit_note_id'),
+            purchase_bill_id=request.data.get('purchase_bill_id'),
             transport=request.data,
             idempotency_key=request.headers.get('Idempotency-Key', ''),
             request_id=rid,
@@ -364,7 +418,14 @@ def generate_eway_bill_view(request):
             rid,
             {'X-Idempotent-Replay': 'false' if created else 'true'},
         )
-    except (SalesInvoice.DoesNotExist, DeliveryChallan.DoesNotExist, StockTransfer.DoesNotExist):
+    except (
+        SalesInvoice.DoesNotExist,
+        DeliveryChallan.DoesNotExist,
+        StockTransfer.DoesNotExist,
+        CreditNote.DoesNotExist,
+        DebitNote.DoesNotExist,
+        PurchaseBill.DoesNotExist,
+    ):
         return _error(rid, [{'code': 'NOT_FOUND', 'field': '', 'message': 'Source document not found.'}], 404)
     except PreFlightValidationError as exc:
         return _error(rid, exc.errors, 422)

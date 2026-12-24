@@ -488,6 +488,8 @@ class EWayBill(models.Model):
         ('INV', 'Tax Invoice'),
         ('CHL', 'Delivery Challan'),
         ('BIL', 'Bill of Supply'),
+        ('CRN', 'Credit Note'),
+        ('DBN', 'Debit Note'),
         ('OTH', 'Others'),
     ]
     TRANS_MODE_CHOICES = [
@@ -518,6 +520,15 @@ class EWayBill(models.Model):
     )
     stock_transfer = models.ForeignKey(
         'inventory.StockTransfer', on_delete=models.CASCADE, related_name='eway_bills', null=True, blank=True
+    )
+    credit_note = models.ForeignKey(
+        'CreditNote', on_delete=models.CASCADE, related_name='eway_bills', null=True, blank=True
+    )
+    debit_note = models.ForeignKey(
+        'DebitNote', on_delete=models.CASCADE, related_name='eway_bills', null=True, blank=True
+    )
+    purchase_bill = models.ForeignKey(
+        'PurchaseBill', on_delete=models.CASCADE, related_name='eway_bills', null=True, blank=True
     )
 
     eway_bill_number = models.CharField(max_length=50, blank=True, db_index=True, help_text="Generated e-way bill number")
@@ -577,6 +588,21 @@ class EWayBill(models.Model):
                 condition=models.Q(stock_transfer__isnull=False, status__in=['draft', 'submitting', 'generated']),
                 name='uniq_active_ewb_per_transfer',
             ),
+            models.UniqueConstraint(
+                fields=['credit_note'],
+                condition=models.Q(credit_note__isnull=False, status__in=['draft', 'submitting', 'generated']),
+                name='uniq_active_ewb_per_credit_note',
+            ),
+            models.UniqueConstraint(
+                fields=['debit_note'],
+                condition=models.Q(debit_note__isnull=False, status__in=['draft', 'submitting', 'generated']),
+                name='uniq_active_ewb_per_debit_note',
+            ),
+            models.UniqueConstraint(
+                fields=['purchase_bill'],
+                condition=models.Q(purchase_bill__isnull=False, status__in=['draft', 'submitting', 'generated']),
+                name='uniq_active_ewb_per_purchase_bill',
+            ),
         ]
 
     @property
@@ -587,6 +613,12 @@ class EWayBill(models.Model):
             return self.delivery_challan.challan_number
         if self.stock_transfer_id and self.stock_transfer:
             return str(self.stock_transfer.transfer_number or self.stock_transfer_id)[:24]
+        if self.credit_note_id and self.credit_note:
+            return self.credit_note.credit_note_number
+        if self.debit_note_id and self.debit_note:
+            return self.debit_note.debit_note_number
+        if self.purchase_bill_id and self.purchase_bill:
+            return getattr(self.purchase_bill, 'bill_number', '') or str(self.purchase_bill_id)[:24]
         return 'DEMO-SAMPLE'
 
     def __str__(self):
@@ -605,7 +637,9 @@ class EInvoice(models.Model):
     ]
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    invoice = models.ForeignKey(SalesInvoice, on_delete=models.CASCADE, related_name='e_invoices')
+    invoice = models.ForeignKey(SalesInvoice, on_delete=models.CASCADE, related_name='e_invoices', null=True, blank=True)
+    credit_note = models.ForeignKey('CreditNote', on_delete=models.CASCADE, related_name='e_invoices', null=True, blank=True)
+    debit_note = models.ForeignKey('DebitNote', on_delete=models.CASCADE, related_name='e_invoices', null=True, blank=True)
 
     irn = models.CharField(max_length=100, blank=True, db_index=True, help_text="Invoice Reference Number from NIC")
     ack_number = models.CharField(max_length=50, blank=True)
@@ -637,13 +671,29 @@ class EInvoice(models.Model):
         constraints = [
             models.UniqueConstraint(
                 fields=['invoice'],
-                condition=models.Q(status__in=['pending', 'submitting', 'generated']),
+                condition=models.Q(invoice__isnull=False, status__in=['pending', 'submitting', 'generated']),
                 name='uniq_active_einvoice_per_invoice',
+            ),
+            models.UniqueConstraint(
+                fields=['credit_note'],
+                condition=models.Q(credit_note__isnull=False, status__in=['pending', 'submitting', 'generated']),
+                name='uniq_active_einvoice_per_credit_note',
+            ),
+            models.UniqueConstraint(
+                fields=['debit_note'],
+                condition=models.Q(debit_note__isnull=False, status__in=['pending', 'submitting', 'generated']),
+                name='uniq_active_einvoice_per_debit_note',
             ),
         ]
 
     def __str__(self):
-        return f"E-Invoice IRN: {self.irn or 'Pending'} for {self.invoice.invoice_number}"
+        ref = (
+            self.invoice.invoice_number if self.invoice_id and self.invoice
+            else self.credit_note.credit_note_number if self.credit_note_id and self.credit_note
+            else self.debit_note.debit_note_number if self.debit_note_id and self.debit_note
+            else str(self.id)
+        )
+        return f"E-Invoice IRN: {self.irn or 'Pending'} for {ref}"
 
 
 from django.db.models.signals import pre_delete

@@ -36,16 +36,21 @@ class ServiceCircuitBreaker:
         self.recovery_seconds = int(getattr(settings, 'PERIONE_CB_RECOVERY_SECONDS', 30))
         self.fail_key = f'perione:cb:{service}:failures'
         self.open_until_key = f'perione:cb:{service}:open_until'
+        self.half_open_key = f'perione:cb:{service}:half_open'
 
     def before_call(self) -> None:
         open_until = cache.get(self.open_until_key)
         if open_until is not None:
-            remaining = max(1, int(open_until - time.time()))
-            if remaining > 0 and open_until > time.time():
+            now = time.time()
+            if open_until > now:
+                remaining = max(1, int(open_until - now))
                 raise CircuitBreakerOpenError(self.service, remaining)
+            # Recovery window elapsed: allow only ONE probe request (HALF-OPEN gate)
+            if not cache.add(self.half_open_key, 1, timeout=10):
+                raise CircuitBreakerOpenError(self.service, 5)
 
     def record_success(self) -> None:
-        cache.delete_many([self.fail_key, self.open_until_key])
+        cache.delete_many([self.fail_key, self.open_until_key, self.half_open_key])
 
     def record_failure(self) -> None:
         try:

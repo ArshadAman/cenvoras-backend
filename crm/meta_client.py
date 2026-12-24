@@ -91,14 +91,25 @@ def verify_webhook_signature(raw_body: bytes, signature_header: str, app_secret:
     return hmac.compare_digest(expected, signature_header.strip())
 
 
-def build_oauth_url(state: str, redirect_uri: str | None = None) -> str:
+META_INBOX_OAUTH_SCOPES = [
+    'pages_show_list',
+    'pages_messaging',
+    'pages_manage_metadata',
+    'instagram_basic',
+    'instagram_manage_messages',
+    'whatsapp_business_management',
+    'whatsapp_business_messaging',
+]
+
+
+def build_oauth_url(state: str, redirect_uri: str | None = None, scopes: list[str] | None = None) -> str:
     """Build the Meta OAuth dialog URL with least-privilege CRM scopes."""
     cfg = get_meta_config()
     params = {
         'client_id': cfg['app_id'],
         'redirect_uri': redirect_uri or cfg['redirect_uri'],
         'state': state,
-        'scope': ','.join(META_OAUTH_SCOPES),
+        'scope': ','.join(scopes if scopes is not None else META_OAUTH_SCOPES),
         'response_type': 'code',
     }
     return f'{META_OAUTH_DIALOG_URL}?{urlencode(params)}'

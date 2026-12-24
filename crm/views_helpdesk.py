@@ -21,6 +21,7 @@ from crm.models_helpdesk import (
     Message,
     SLAPolicy,
     Ticket,
+    TicketComment,
 )
 from crm.models_portal import ClientPortalSettings
 from crm.permissions import IsCRMManagerOrAdmin, IsCRMTenantMember
@@ -31,6 +32,7 @@ from crm.serializers_helpdesk import (
     KBArticleSerializer,
     MessageSerializer,
     SLAPolicySerializer,
+    TicketCommentSerializer,
     TicketSerializer,
 )
 from lead_ops.permissions import get_active_tenant
@@ -252,6 +254,9 @@ class TicketViewSet(viewsets.ModelViewSet):
         priority = self.request.query_params.get('priority')
         if priority:
             qs = qs.filter(priority=priority)
+        q = (self.request.query_params.get('q') or '').strip()
+        if q:
+            qs = qs.filter(Q(subject__icontains=q) | Q(ticket_number__icontains=q) | Q(description__icontains=q))
         return qs
 
     def perform_create(self, serializer):
@@ -259,11 +264,20 @@ class TicketViewSet(viewsets.ModelViewSet):
         priority = serializer.validated_data.get('priority', 'medium')
         fr_due, res_due = _compute_sla_deadlines(tenant, priority)
         ticket_number = next_crm_sequence(Ticket, tenant, 'ticket_number', 'TKT')
-        serializer.save(
+        ticket = serializer.save(
             tenant=tenant,
             ticket_number=ticket_number,
             first_response_due_at=fr_due,
             resolution_due_at=res_due,
+        )
+        from crm.views_automations import dispatch_automation_event
+        dispatch_automation_event(
+            tenant,
+            'ticket.created',
+            {
+                'ticket_id': str(ticket.id),
+                'contact_id': str(ticket.contact_id) if ticket.contact_id else None,
+            },
         )
 
     @action(detail=True, methods=['post'])
@@ -276,6 +290,34 @@ class TicketViewSet(viewsets.ModelViewSet):
             ticket.sla_breached = True
         ticket.save(update_fields=['status', 'resolved_at', 'sla_breached', 'updated_at'])
         return Response(TicketSerializer(ticket).data)
+
+    @action(detail=True, methods=['get', 'post'])
+    def comments(self, request, pk=None):
+        ticket = self.get_object()
+        if request.method == 'GET':
+            qs = ticket.comments.select_related('author_user', 'author_contact')
+            return Response(TicketCommentSerializer(qs, many=True).data)
+
+        body = (request.data.get('body') or '').strip()
+        is_internal = bool(request.data.get('is_internal', False))
+        if not body:
+            return Response({'detail': 'Comment body is required.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        comment = TicketComment.objects.create(
+            tenant=ticket.tenant,
+            ticket=ticket,
+            author_user=request.user,
+            body=body,
+            is_internal=is_internal,
+        )
+        # Public staff reply satisfies first_responded_at SLA
+        if not is_internal and ticket.first_responded_at is None:
+            now = timezone.now()
+            ticket.first_responded_at = now
+            if ticket.first_response_due_at and now > ticket.first_response_due_at:
+                ticket.sla_breached = True
+            ticket.save(update_fields=['first_responded_at', 'sla_breached', 'updated_at'])
+        return Response(TicketCommentSerializer(comment).data, status=status.HTTP_201_CREATED)
 
 
 class KBArticleViewSet(viewsets.ModelViewSet):

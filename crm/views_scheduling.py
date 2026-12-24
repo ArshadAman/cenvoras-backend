@@ -241,4 +241,11 @@ class PublicBookingReserveAPIView(APIView):
                 metadata={'booking_id': str(booking.id)},
             )
 
+        from crm.views_automations import dispatch_automation_event
+        dispatch_automation_event(
+            rule.tenant,
+            'booking.confirmed',
+            {'booking_id': str(booking.id), 'contact_id': str(contact.id)},
+        )
+
         return Response(BookingSerializer(booking).data, status=status.HTTP_201_CREATED)

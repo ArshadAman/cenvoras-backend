@@ -119,3 +119,59 @@ class Layer2HelpdeskTests(TestCase):
         # Other tenant cannot see or access this ticket
         self.client.force_authenticate(user=self.other_tenant)
         self.assertEqual(self.client.get(f'/api/crm/helpdesk/tickets/{ticket_id}/').status_code, 404)
+
+    @patch('crm.permissions.get_tenant_entitlements', return_value={'has_crm': True})
+    def test_ticket_comments_internal_privacy_and_portal_submission(self, _mock_ent):
+        from datetime import timedelta
+        from django.utils import timezone
+        from crm.models_core import Contact
+        from crm.models_portal import ClientPortalSession, hash_secret
+
+        contact = Contact.objects.create(tenant=self.tenant, first_name='Sara', email='sara@client.test')
+        ClientPortalSession.objects.create(
+            tenant=self.tenant,
+            contact=contact,
+            token_hash=hash_secret('tok_sara'),
+            expires_at=timezone.now() + timedelta(days=1),
+        )
+
+        # Client submits ticket from portal
+        self.client.force_authenticate(user=None)
+        ct = self.client.post(
+            '/api/crm/portal/l2-studio/tickets/',
+            {'subject': 'Need logo resize', 'description': 'SVG please', 'priority': 'high'},
+            format='json',
+            HTTP_X_PORTAL_TOKEN='tok_sara',
+        )
+        self.assertEqual(ct.status_code, 201)
+        tid = ct.data['id']
+
+        # Staff adds internal note + public reply
+        self.client.force_authenticate(user=self.tenant)
+        self.client.post(
+            f'/api/crm/helpdesk/tickets/{tid}/comments/',
+            {'body': 'SECRET INTERNAL NOTE', 'is_internal': True},
+            format='json',
+        )
+        self.client.post(
+            f'/api/crm/helpdesk/tickets/{tid}/comments/',
+            {'body': 'Working on it!', 'is_internal': False},
+            format='json',
+        )
+        self.assertIsNotNone(Ticket.objects.get(id=tid).first_responded_at)
+
+        # Portal summary exposes public reply ONLY (never internal note)
+        self.client.force_authenticate(user=None)
+        summ = self.client.get('/api/crm/portal/l2-studio/summary/', HTTP_X_PORTAL_TOKEN='tok_sara')
+        self.assertEqual(summ.status_code, 200)
+        bodies = [c['body'] for c in summ.data['tickets'][0]['comments']]
+        self.assertEqual(bodies, ['Working on it!'])
+
+        # Client replies to own ticket
+        rep = self.client.post(
+            f'/api/crm/portal/l2-studio/tickets/{tid}/reply/',
+            {'body': 'Thanks!'},
+            format='json',
+            HTTP_X_PORTAL_TOKEN='tok_sara',
+        )
+        self.assertEqual(rep.status_code, 201)

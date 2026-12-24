@@ -23,6 +23,8 @@ from crm.billing_utils import next_crm_sequence
 from crm.models_billing import AgencyInvoice, AgencyInvoiceItem, AgencyPayment, AgencyQuote
 from crm.models_core import Contact, Deal
 from crm.models_engagement import ActivityLog, Task
+from crm.models_helpdesk import KBArticle, Ticket, TicketComment
+from crm.views_helpdesk import _compute_sla_deadlines
 from crm.models_portal import (
     DEFAULT_VISIBLE_SECTIONS,
     AssetCollection,
@@ -449,7 +451,126 @@ class PortalSummaryAPIView(APIView):
                 for t in tasks
             ]
 
+        # Support tickets (strictly scoped to contact/account, internal notes NEVER included)
+        tickets = (
+            Ticket.objects.filter(tenant=portal.tenant)
+            .filter(scope_q)
+            .prefetch_related('comments')
+            .order_by('-created_at')
+        )
+        payload['tickets'] = [
+            {
+                'id': str(t.id),
+                'ticket_number': t.ticket_number,
+                'subject': t.subject,
+                'description': t.description,
+                'priority': t.priority,
+                'status': t.status,
+                'created_at': t.created_at,
+                'comments': [
+                    {
+                        'id': str(c.id),
+                        'body': c.body,
+                        'author': 'Support' if c.author_user_id else str(session.contact),
+                        'created_at': c.created_at,
+                    }
+                    for c in t.comments.all()
+                    if not c.is_internal
+                ],
+            }
+            for t in tickets
+        ]
+        kb = KBArticle.objects.filter(tenant=portal.tenant, is_public=True).order_by('category', 'title')
+        payload['kb_articles'] = [
+            {'id': str(a.id), 'title': a.title, 'slug': a.slug, 'category': a.category, 'body': a.body}
+            for a in kb
+        ]
+
         return Response(payload)
+
+
+class PortalTicketCreateAPIView(APIView):
+    """Allow an authenticated portal client to submit a support ticket."""
+
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request, slug: str):
+        portal = get_object_or_404(ClientPortalSettings, slug=slug, is_enabled=True)
+        session = _get_portal_session(request, portal)
+        if not session:
+            return Response({'detail': 'Portal authentication required.'}, status=status.HTTP_401_UNAUTHORIZED)
+
+        subject = (request.data.get('subject') or '').strip()
+        description = (request.data.get('description') or '').strip()
+        priority = (request.data.get('priority') or 'medium').strip()
+        if priority not in ('low', 'medium', 'high', 'urgent'):
+            priority = 'medium'
+        if not subject:
+            return Response({'detail': 'subject is required.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        fr_due, res_due = _compute_sla_deadlines(portal.tenant, priority)
+        ticket_number = next_crm_sequence(Ticket, portal.tenant, 'ticket_number', 'TKT')
+        ticket = Ticket.objects.create(
+            tenant=portal.tenant,
+            ticket_number=ticket_number,
+            account=session.account,
+            contact=session.contact,
+            subject=subject,
+            description=description,
+            priority=priority,
+            status='open',
+            first_response_due_at=fr_due,
+            resolution_due_at=res_due,
+        )
+        return Response(
+            {
+                'id': str(ticket.id),
+                'ticket_number': ticket.ticket_number,
+                'subject': ticket.subject,
+                'status': ticket.status,
+                'priority': ticket.priority,
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class PortalTicketReplyAPIView(APIView):
+    """Allow an authenticated portal client to reply to their own support ticket."""
+
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request, slug: str, ticket_id):
+        portal = get_object_or_404(ClientPortalSettings, slug=slug, is_enabled=True)
+        session = _get_portal_session(request, portal)
+        if not session:
+            return Response({'detail': 'Portal authentication required.'}, status=status.HTTP_401_UNAUTHORIZED)
+
+        body = (request.data.get('body') or '').strip()
+        if not body:
+            return Response({'detail': 'Reply body is required.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        scope_q = Q(contact=session.contact)
+        if session.account_id:
+            scope_q |= Q(account_id=session.account_id)
+
+        ticket = Ticket.objects.filter(id=ticket_id, tenant=portal.tenant).filter(scope_q).first()
+        if not ticket:
+            return Response({'detail': 'Ticket not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        comment = TicketComment.objects.create(
+            tenant=portal.tenant,
+            ticket=ticket,
+            author_contact=session.contact,
+            body=body,
+            is_internal=False,
+        )
+        if ticket.status == 'pending':
+            ticket.status = 'open'
+            ticket.save(update_fields=['status', 'updated_at'])
+        return Response(
+            {'id': str(comment.id), 'body': comment.body, 'created_at': comment.created_at},
+            status=status.HTTP_201_CREATED,
+        )
 
 
 class PortalApprovalDecideAPIView(APIView):
@@ -605,6 +726,17 @@ class PublicQuoteSignAPIView(APIView):
                 body=f'E-signed electronically ({signature_type}) by {signer_email}.',
                 metadata={'signature_id': str(sig.id), 'sha256': doc_sha256},
             )
+
+        from crm.views_automations import dispatch_automation_event
+        dispatch_automation_event(
+            quote.tenant,
+            'proposal.signed',
+            {
+                'quote_id': str(quote.id),
+                'deal_id': str(quote.deal_id) if quote.deal_id else None,
+                'contact_id': str(quote.contact_id) if quote.contact_id else None,
+            },
+        )
 
         return Response(
             {

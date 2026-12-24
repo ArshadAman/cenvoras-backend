@@ -54,6 +54,7 @@ from .models_helpdesk import (  # noqa: F401
     Message,
     SLAPolicy,
     Ticket,
+    TicketComment,
 )
 from .models_scheduling import (  # noqa: F401
     Booking,

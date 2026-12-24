@@ -40,7 +40,10 @@ class Layer4AutomationsTests(TestCase):
                 'name': 'Post-Sign Onboarding',
                 'trigger_event': 'proposal.signed',
                 'requires_approval': True,
-                'nodes_json': [{'action': 'send_welcome_email'}, {'action': 'create_kickoff_task'}],
+                'nodes_json': [
+                    {'action': 'create_task', 'title': 'Kickoff call', 'due_hours': 24},
+                    {'action': 'log_activity', 'title': 'Onboarding started'},
+                ],
             },
             format='json',
         )
@@ -57,14 +60,35 @@ class Layer4AutomationsTests(TestCase):
         self.assertEqual(app.status_code, 200)
         self.assertEqual(app.data['status'], 'completed')
         self.assertEqual(len(app.data['log_json']), 2)
+        self.assertIn('task_id', app.data['log_json'][0]['result'])
 
-        # Referral record lifecycle
+        # Auto-dispatch on ticket.created
+        self.client.post(
+            '/api/crm/automations/flows/',
+            {
+                'name': 'Ticket Follow-up',
+                'trigger_event': 'ticket.created',
+                'requires_approval': False,
+                'nodes_json': [{'action': 'log_activity', 'title': 'Auto-logged ticket event'}],
+            },
+            format='json',
+        )
+        t_resp = self.client.post('/api/crm/helpdesk/tickets/', {'subject': 'Auto test'}, format='json')
+        self.assertEqual(t_resp.status_code, 201)
+
+        # Referral record lifecycle: pending -> approved -> paid + CSV export
         ref = self.client.post(
             '/api/crm/referrals/',
             {'deal': str(self.deal.id), 'commission_amount': '2500.00'},
             format='json',
         )
         self.assertEqual(ref.status_code, 201)
+        appr = self.client.post(f"/api/crm/referrals/{ref.data['id']}/approve/")
+        self.assertEqual(appr.status_code, 200)
+        self.assertEqual(appr.data['status'], 'approved')
         paid = self.client.post(f"/api/crm/referrals/{ref.data['id']}/mark-paid/")
         self.assertEqual(paid.status_code, 200)
         self.assertEqual(paid.data['status'], 'paid')
+        csv_resp = self.client.get('/api/crm/referrals/export-csv/')
+        self.assertEqual(csv_resp.status_code, 200)
+        self.assertIn('TOTAL,2500.00', csv_resp.content.decode('utf-8'))

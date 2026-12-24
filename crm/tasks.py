@@ -89,7 +89,7 @@ def ingest_webhook_lead_task(
                 tenant=form.tenant,
                 activity_type='system',
                 subject=f"Captured lead via {form.name}",
-                metadata={'utm': utm, 'form_id': str(form.id)},
+                metadata={'utm': utm, 'form_id': str(form.id), 'data': data},
                 lead=created_lead,
             )
             return {'status': 'created_lead', 'lead_id': str(created_lead.id)}
@@ -127,7 +127,7 @@ def ingest_webhook_lead_task(
             tenant=form.tenant,
             activity_type='system',
             subject=f"Captured inquiry via {form.name}",
-            metadata={'utm': utm, 'form_id': str(form.id)},
+            metadata={'utm': utm, 'form_id': str(form.id), 'data': data},
             contact=contact,
             deal=deal,
         )

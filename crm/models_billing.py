@@ -2,6 +2,7 @@ import secrets
 import uuid
 
 from django.conf import settings
+from django.contrib.postgres.indexes import GinIndex
 from django.db import models
 from django.utils import timezone
 
@@ -89,6 +90,15 @@ class AgencyQuote(models.Model):
     place_of_supply = models.CharField(max_length=50, blank=True, default='')
     terms_and_conditions = models.TextField(blank=True, default='')
     notes = models.TextField(blank=True, default='')
+    sections_json = models.JSONField(default=list, blank=True)
+    packages_json = models.JSONField(default=list, blank=True)
+    requires_signature = models.BooleanField(default=False)
+    deposit_on_sign_percent = models.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -214,9 +224,20 @@ class AgencyInvoice(models.Model):
     amount_paid = models.DecimalField(max_digits=14, decimal_places=2, default=0)
     balance_due = models.DecimalField(max_digits=14, decimal_places=2, default=0)
     place_of_supply = models.CharField(max_length=50, blank=True, default='')
+    promo_code = models.ForeignKey(
+        'crm.PromoCode',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='invoices',
+    )
+    promo_discount_amount = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    tip_amount = models.DecimalField(max_digits=14, decimal_places=2, default=0)
     payment_link_url = models.URLField(max_length=500, blank=True, default='')
+    gateway_order_id = models.CharField(max_length=120, blank=True, default='', db_index=True)
     upi_qr_payload = models.TextField(blank=True, default='')
     erp_invoice_id = models.UUIDField(null=True, blank=True)
+    custom_data = models.JSONField(default=dict, blank=True)
     notes = models.TextField(blank=True, default='')
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -234,6 +255,7 @@ class AgencyInvoice(models.Model):
                 fields=['tenant', 'status', 'due_date'],
                 name='idx_crm_inv_status_due',
             ),
+            GinIndex(fields=['custom_data'], name='gin_crm_inv_custom_data'),
         ]
 
     def __str__(self):

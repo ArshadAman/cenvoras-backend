@@ -7,7 +7,13 @@ from crm.views_onboarding import ApplyTemplateSerializer
 
 class OnboardingTemplatesTests(SimpleTestCase):
     def test_all_four_industry_templates_are_valid(self):
-        expected = {'real_estate', 'software_agency', 'digital_marketing', 'general_b2b'}
+        expected = {
+            'b2b_distribution',
+            'real_estate',
+            'software_agency',
+            'digital_marketing',
+            'general_b2b',
+        }
         self.assertEqual(set(INDUSTRY_TEMPLATES.keys()), expected)
         for key, spec in INDUSTRY_TEMPLATES.items():
             stages = spec['stages']

@@ -36,3 +36,35 @@ from .models_integrations import (  # noqa: F401
     MetaLeadWebhookEvent,
     MetaManagedCampaign,
 )
+from .models_portal import (  # noqa: F401
+    AssetCollection,
+    ClientApproval,
+    ClientPortalOTP,
+    ClientPortalSession,
+    ClientPortalSettings,
+    DealExpense,
+    PromoCode,
+    ProposalSignature,
+    QuotePaymentSchedule,
+)
+from .models_helpdesk import (  # noqa: F401
+    ChannelAccount,
+    Conversation,
+    KBArticle,
+    Message,
+    SLAPolicy,
+    Ticket,
+)
+from .models_scheduling import (  # noqa: F401
+    Booking,
+    BookingRule,
+    CRMRolePrivacy,
+    Resource,
+    ResourceReservation,
+)
+from .models_automations import (  # noqa: F401
+    AutomationFlow,
+    AutomationRun,
+    EmailCampaign,
+    ReferralRecord,
+)

@@ -50,20 +50,39 @@ class WebFormViewSet(viewsets.ModelViewSet):
                 activity_type='system',
                 metadata__form_id=str(form.id),
             )
+            .select_related('contact', 'deal', 'lead')
             .order_by('-created_at')[:50]
         )
-        return Response([
-            {
+        rows = []
+        for l in logs:
+            submitted = dict((l.metadata or {}).get('data') or {})
+            if not submitted:
+                if l.lead_id:
+                    submitted = {
+                        'name': l.lead.name,
+                        'phone': l.lead.phone,
+                        'email': l.lead.email,
+                        'company': l.lead.company,
+                    }
+                    if isinstance(l.lead.metadata, dict) and l.lead.metadata.get('raw'):
+                        submitted.update(l.lead.metadata['raw'])
+                elif l.contact_id:
+                    submitted = {
+                        'name': str(l.contact),
+                        'phone': l.contact.phone,
+                        'email': l.contact.email,
+                    }
+            rows.append({
                 'id': str(l.id),
                 'subject': l.subject,
                 'created_at': l.created_at,
                 'metadata': l.metadata,
+                'submitted_data': {k: v for k, v in submitted.items() if v not in (None, '')},
                 'contact': str(l.contact_id) if l.contact_id else None,
                 'deal': str(l.deal_id) if l.deal_id else None,
                 'lead': str(l.lead_id) if l.lead_id else None,
-            }
-            for l in logs
-        ])
+            })
+        return Response(rows)
 
     @action(detail=True, methods=['post'], url_path='test-submit')
     def test_submit(self, request, pk=None):

@@ -23,6 +23,7 @@ class WebFormSerializer(serializers.ModelSerializer):
             'redirect_url',
             'thank_you_message',
             'show_branding',
+            'theme_config',
             'is_active',
             'submissions_count',
             'public_url',

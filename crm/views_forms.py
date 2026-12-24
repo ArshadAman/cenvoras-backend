@@ -109,18 +109,22 @@ class PublicWebFormSubmitAPIView(APIView):
         form = get_object_or_404(WebForm.objects.only('id', 'thank_you_message', 'redirect_url'), slug=slug, is_active=True)
         source_ip = request.META.get('HTTP_X_FORWARDED_FOR', '').split(',')[0].strip() or request.META.get('REMOTE_ADDR', '')
 
-        ingest_webhook_lead_task.delay(
-            {'data': ser.validated_data['data'], 'utm': ser.validated_data['utm']},
-            str(form.id),
-            source_ip,
-        )
+        payload = {'data': ser.validated_data['data'], 'utm': ser.validated_data['utm']}
+        try:
+            result = ingest_webhook_lead_task(payload, str(form.id), source_ip)
+        except Exception as exc:
+            return Response(
+                {'detail': f'Could not save submission: {exc}'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
         return Response(
             {
                 'status': 'accepted',
+                'result': result,
                 'thank_you_message': form.thank_you_message,
                 'redirect_url': form.redirect_url,
             },
-            status=status.HTTP_202_ACCEPTED,
+            status=status.HTTP_201_CREATED,
         )
 
 

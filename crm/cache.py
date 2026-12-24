@@ -134,6 +134,7 @@ def get_cached_webform_schema(slug: str) -> dict[str, Any] | None:
                 'redirect_url',
                 'thank_you_message',
                 'show_branding',
+                'theme_config',
                 'is_active',
             )
             .first()
@@ -148,6 +149,7 @@ def get_cached_webform_schema(slug: str) -> dict[str, Any] | None:
             'redirect_url': form.redirect_url,
             'thank_you_message': form.thank_you_message,
             'show_branding': form.show_branding,
+            'theme_config': form.theme_config or {},
         }
 
     return cache_get_or_set(webform_cache_key(slug), TTL_WEBFORM, _build)

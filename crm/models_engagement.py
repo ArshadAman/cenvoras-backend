@@ -322,6 +322,7 @@ class WebForm(models.Model):
         default='Thank you! Our team will reach out shortly.',
     )
     show_branding = models.BooleanField(default=True)
+    theme_config = models.JSONField(default=dict, blank=True)
     is_active = models.BooleanField(default=True)
     submissions_count = models.PositiveIntegerField(default=0)
     created_at = models.DateTimeField(auto_now_add=True)

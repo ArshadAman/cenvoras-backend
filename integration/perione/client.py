@@ -189,8 +189,14 @@ class PeriOneClient:
                 or (data.get('Data') or {}).get('AuthToken')
                 or ''
             )
-            if token:
-                cache.set(self.creds.token_cache_key, token, timeout=self.token_ttl)
+            if not token:
+                raise PeriOneAPIError(
+                    f'PeriOne {self.creds.service} authentication succeeded but returned no auth token.',
+                    status_code=502,
+                    errors=[{'code': 'EMPTY_AUTH_TOKEN', 'field': 'auth_token', 'message': 'Authentication response did not include an auth token.'}],
+                    raw=data,
+                )
+            cache.set(self.creds.token_cache_key, token, timeout=self.token_ttl)
             return token
 
     def _do_request(
@@ -286,6 +292,10 @@ class PeriOneClient:
 
         return data
 
+    @staticmethod
+    def _is_expired_token_error(exc: PeriOneAPIError) -> bool:
+        return any(e.get('code') in ('NIC_238', 'NIC_105') for e in (exc.errors or []))
+
     def request_eway(
         self,
         method: str,
@@ -299,7 +309,17 @@ class PeriOneClient:
         resp = self._do_request(
             method, url, headers=headers, params=query, json_body=json_body, safe_retry=(method == 'GET')
         )
-        return self._parse_json(resp), resp.status_code
+        try:
+            return self._parse_json(resp), resp.status_code
+        except PeriOneAPIError as exc:
+            if not self._is_expired_token_error(exc):
+                raise
+            # Refresh expired NIC auth token once and retry
+            headers['auth-token'] = self.get_auth_token(force_refresh=True)
+            resp = self._do_request(
+                method, url, headers=headers, params=query, json_body=json_body, safe_retry=(method == 'GET')
+            )
+            return self._parse_json(resp), resp.status_code
 
     def request_einvoice(
         self,
@@ -314,4 +334,13 @@ class PeriOneClient:
         resp = self._do_request(
             method, url, headers=headers, params=query, json_body=json_body, safe_retry=(method == 'GET')
         )
-        return self._parse_json(resp), resp.status_code
+        try:
+            return self._parse_json(resp), resp.status_code
+        except PeriOneAPIError as exc:
+            if not self._is_expired_token_error(exc):
+                raise
+            headers['auth-token'] = self.get_auth_token(force_refresh=True)
+            resp = self._do_request(
+                method, url, headers=headers, params=query, json_body=json_body, safe_retry=(method == 'GET')
+            )
+            return self._parse_json(resp), resp.status_code

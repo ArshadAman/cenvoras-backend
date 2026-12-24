@@ -8,6 +8,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from celery import shared_task
 from django.conf import settings
 from .models import NotificationLog
+from .perione.tasks import reconcile_stuck_perione_submissions  # noqa: F401
 
 logger = logging.getLogger(__name__)
 

@@ -935,8 +935,9 @@ def generate_einvoice(request):
         return Response({'error': 'invoice_id is required'}, status=400)
 
     tenant = getattr(request.user, 'active_tenant', request.user)
-    from integration.perione.compliance_service import generate_einvoice_for_invoice
+    from integration.perione.compliance_service import ConflictError, generate_einvoice_for_invoice
     from integration.perione.client import PeriOneAPIError
+    from integration.perione.validators import PreFlightValidationError
 
     try:
         einv, created = generate_einvoice_for_invoice(
@@ -957,6 +958,10 @@ def generate_einvoice(request):
         }, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
     except SalesInvoice.DoesNotExist:
         return Response({'error': 'Invoice not found'}, status=404)
+    except PreFlightValidationError as exc:
+        return Response({'error': exc.errors[0]['message'] if exc.errors else 'Validation failed', 'errors': exc.errors}, status=422)
+    except ConflictError as exc:
+        return Response({'error': str(exc)}, status=status.HTTP_409_CONFLICT)
     except PeriOneAPIError as exc:
         return Response({'error': exc.message}, status=exc.status_code or 502)
 
@@ -971,8 +976,11 @@ def generate_eway_bill(request):
     Body: { "invoice_id" | "challan_id" | "transfer_id": "uuid", "vehicle_no": "...", "distance_km": 150 }
     """
     tenant = getattr(request.user, 'active_tenant', request.user)
-    from integration.perione.compliance_service import generate_eway_bill_for_document
+    from billing.models_sidecar import DeliveryChallan
+    from inventory.models import StockTransfer
+    from integration.perione.compliance_service import ConflictError, generate_eway_bill_for_document
     from integration.perione.client import PeriOneAPIError
+    from integration.perione.validators import PreFlightValidationError
 
     invoice_id = request.data.get('invoice_id')
     challan_id = request.data.get('challan_id') or request.data.get('delivery_challan_id')
@@ -1004,8 +1012,12 @@ def generate_eway_bill(request):
             'idempotent_replay': not created,
             'message': 'SANDBOX DEMO E-Way Bill generated (not valid for transit).' if ewb.is_demo else 'E-Way Bill generated successfully.',
         }, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
-    except SalesInvoice.DoesNotExist:
-        return Response({'error': 'Invoice not found'}, status=404)
+    except (SalesInvoice.DoesNotExist, DeliveryChallan.DoesNotExist, StockTransfer.DoesNotExist):
+        return Response({'error': 'Source document not found'}, status=404)
+    except PreFlightValidationError as exc:
+        return Response({'error': exc.errors[0]['message'] if exc.errors else 'Validation failed', 'errors': exc.errors}, status=422)
+    except ConflictError as exc:
+        return Response({'error': str(exc)}, status=status.HTTP_409_CONFLICT)
     except ValueError as exc:
         return Response({'error': str(exc)}, status=400)
     except PeriOneAPIError as exc:

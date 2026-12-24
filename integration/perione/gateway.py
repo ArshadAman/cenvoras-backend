@@ -44,7 +44,8 @@ class PeriOneGateway:
 
     def resolve_credentials(self, service: str, config: Optional[TenantPeriOneConfig] = None) -> PeriOneCredentials:
         cfg = config or self.get_or_create_config()
-        mode = self.platform_mode() if cfg.mode not in ('sandbox', 'live') else cfg.mode
+        # PERIONE_MODE in .env is authoritative so switching Sandbox -> Live requires zero DB/code changes.
+        mode = self.platform_mode()
         base_url = getattr(settings, 'PERIONE_BASE_URL', 'https://staging.perione.in')
 
         if service == 'eway' and cfg.has_byok_eway:

@@ -1315,8 +1315,9 @@ from .bulk_delete import bulk_delete_products, bulk_restore_products, restore_pr
 def stock_transfer_eway_bill(request, pk):
     """Generate E-Way Bill / e-Way Challan for a StockTransfer via PeriOneGateway."""
     tenant = getattr(request.user, 'active_tenant', request.user)
-    from integration.perione.compliance_service import generate_eway_bill_for_document
+    from integration.perione.compliance_service import ConflictError, generate_eway_bill_for_document
     from integration.perione.client import PeriOneAPIError
+    from integration.perione.validators import PreFlightValidationError
     from integration.perione.views import _serialize_ewb
 
     try:
@@ -1332,6 +1333,10 @@ def stock_transfer_eway_bill(request, pk):
         )
     except StockTransfer.DoesNotExist:
         return Response({'error': 'Stock transfer not found.'}, status=404)
+    except PreFlightValidationError as exc:
+        return Response({'error': exc.errors[0]['message'] if exc.errors else 'Validation failed.', 'errors': exc.errors}, status=422)
+    except ConflictError as exc:
+        return Response({'error': str(exc)}, status=status.HTTP_409_CONFLICT)
     except PeriOneAPIError as exc:
         return Response({'error': exc.message}, status=exc.status_code or 502)
 

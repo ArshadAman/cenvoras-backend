@@ -97,6 +97,11 @@ def _frontend_settings_redirect(params: dict) -> HttpResponseRedirect:
     return HttpResponseRedirect(f"{base}/crm/settings?{urlencode(params)}")
 
 
+def _frontend_inbox_redirect(params: dict) -> HttpResponseRedirect:
+    base = get_meta_config()['frontend_base_url']
+    return HttpResponseRedirect(f"{base}/crm/inbox?{urlencode(params)}")
+
+
 class MetaOAuthUrlAPIView(APIView):
     """Generate a CSRF-protected Meta OAuth authorization URL bound to tenant and user."""
 
@@ -110,12 +115,25 @@ class MetaOAuthUrlAPIView(APIView):
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
         tenant = get_active_tenant(request.user)
+        purpose = (request.query_params.get('purpose') or 'ads').strip().lower()
+        channel = (request.query_params.get('channel') or 'messenger').strip().lower()
+        if channel not in ('whatsapp', 'instagram', 'messenger'):
+            channel = 'messenger'
+
         state = secrets.token_urlsafe(32)
         cache.set(
             f'{OAUTH_STATE_PREFIX}{state}',
-            {'tenant_id': str(tenant.id), 'user_id': str(request.user.id)},
+            {
+                'tenant_id': str(tenant.id),
+                'user_id': str(request.user.id),
+                'purpose': purpose,
+                'channel': channel,
+            },
             timeout=OAUTH_STATE_TTL,
         )
+        if purpose == 'inbox':
+            from crm.meta_client import META_INBOX_OAUTH_SCOPES
+            return Response({'auth_url': build_oauth_url(state, scopes=META_INBOX_OAUTH_SCOPES)})
         return Response({'auth_url': build_oauth_url(state)})
 
 
@@ -147,6 +165,33 @@ class MetaOAuthCallbackAPIView(APIView):
             expires_in = int(long_tok.get('expires_in') or 5184000)
             me = fetch_me(user_token)
             pages = fetch_pages(user_token)
+
+            # Unified Inbox Messaging OAuth: create real ChannelAccount(s) and return to /crm/inbox
+            if state_data.get('purpose') == 'inbox':
+                import json as _json
+                from crm.models_helpdesk import ChannelAccount
+
+                inbox_channel = state_data.get('channel') or 'messenger'
+                created_count = 0
+                for p in pages:
+                    page_id = str(p.get('id') or '')
+                    if not page_id:
+                        continue
+                    page_name = str(p.get('name') or f'{inbox_channel.title()} Page')
+                    page_token = p.get('access_token') or user_token
+                    ch_obj, _ = ChannelAccount.objects.update_or_create(
+                        tenant_id=state_data['tenant_id'],
+                        channel=inbox_channel,
+                        identifier=page_id,
+                        defaults={'name': page_name, 'is_active': True},
+                    )
+                    ch_obj.set_credentials(_json.dumps({'page_access_token': page_token}))
+                    ch_obj.save(update_fields=['credentials_encrypted'])
+                    created_count += 1
+                if created_count == 0:
+                    return _frontend_inbox_redirect({'meta_error': 'no_pages_found'})
+                return _frontend_inbox_redirect({'connected': inbox_channel, 'count': created_count})
+
             ad_accounts = fetch_ad_accounts(user_token)
             pixels = []
             for acct in ad_accounts[:10]:  # bounded fan-out during OAuth callback
@@ -165,6 +210,8 @@ class MetaOAuthCallbackAPIView(APIView):
                     logger.info('Skipping pixel auto-fetch for %s: %s', acct_id, px_exc)
         except (MetaAPIError, MetaCircuitOpenError) as exc:
             logger.warning('Meta OAuth exchange failed: %s', exc)
+            if state_data.get('purpose') == 'inbox':
+                return _frontend_inbox_redirect({'meta_error': 'oauth_failed'})
             return _frontend_settings_redirect({'tab': 'integrations', 'meta_error': 'oauth_failed'})
 
         session_key = secrets.token_urlsafe(24)

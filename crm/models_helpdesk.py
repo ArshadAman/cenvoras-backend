@@ -283,6 +283,45 @@ class Ticket(models.Model):
         return f"{self.ticket_number}: {self.subject}"
 
 
+class TicketComment(models.Model):
+    """Reply or internal staff-only note inside a Helpdesk Ticket."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='crm_ticket_comments',
+    )
+    ticket = models.ForeignKey(
+        Ticket,
+        on_delete=models.CASCADE,
+        related_name='comments',
+    )
+    author_user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='authored_crm_ticket_comments',
+    )
+    author_contact = models.ForeignKey(
+        'crm.Contact',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='crm_ticket_comments',
+    )
+    body = models.TextField()
+    is_internal = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['created_at']
+
+    def __str__(self):
+        return f"Comment({self.ticket_id}, internal={self.is_internal})"
+
+
 class KBArticle(models.Model):
     """Knowledge Base article searchable in Helpdesk and optionally in the Client Portal."""
 

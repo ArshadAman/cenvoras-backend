@@ -7,6 +7,7 @@ from crm.models_helpdesk import (
     Message,
     SLAPolicy,
     Ticket,
+    TicketComment,
 )
 
 
@@ -176,6 +177,31 @@ class TicketSerializer(serializers.ModelSerializer):
 
     def get_contact_name(self, obj) -> str:
         return str(obj.contact) if obj.contact_id else ''
+
+
+class TicketCommentSerializer(serializers.ModelSerializer):
+    author_name = serializers.SerializerMethodField(read_only=True)
+
+    class Meta:
+        model = TicketComment
+        fields = [
+            'id',
+            'ticket',
+            'author_user',
+            'author_contact',
+            'author_name',
+            'body',
+            'is_internal',
+            'created_at',
+        ]
+        read_only_fields = ['id', 'ticket', 'author_user', 'author_contact', 'author_name', 'created_at']
+
+    def get_author_name(self, obj) -> str:
+        if obj.author_user_id:
+            return obj.author_user.get_full_name() or obj.author_user.username
+        if obj.author_contact_id:
+            return str(obj.author_contact)
+        return 'System'
 
 
 class KBArticleSerializer(serializers.ModelSerializer):

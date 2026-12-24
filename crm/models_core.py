@@ -18,6 +18,7 @@ class CRMSettings(models.Model):
     """Per-tenant CRM configuration and onboarding state."""
 
     INDUSTRY_CHOICES = [
+        ('b2b_distribution', 'B2B Wholesale / Distribution'),
         ('real_estate', 'Construction & Real Estate'),
         ('software_agency', 'Software / IT Agency'),
         ('digital_marketing', 'Digital Marketing Agency'),
@@ -40,6 +41,8 @@ class CRMSettings(models.Model):
     default_currency = models.CharField(max_length=3, default='INR')
     rotten_deal_days_default = models.PositiveSmallIntegerField(default=14)
     auto_assign_round_robin = models.BooleanField(default=True)
+    terminology_labels = models.JSONField(default=dict, blank=True)
+    document_branding = models.JSONField(default=dict, blank=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
@@ -58,6 +61,7 @@ class CustomFieldDefinition(models.Model):
         ('contact', 'Contact'),
         ('account', 'Account'),
         ('deal', 'Deal'),
+        ('invoice', 'Invoice'),
     ]
     FIELD_TYPE_CHOICES = [
         ('text', 'Text'),

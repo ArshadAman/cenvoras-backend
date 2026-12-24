@@ -5,6 +5,23 @@ from crm.validators import validate_custom_data
 from lead_ops.permissions import get_active_tenant
 
 
+MAX_CUSTOM_FIELDS_PER_ENTITY = 20
+LOCKED_CORE_FIELD_KEYS = frozenset({
+    'id',
+    'name',
+    'first_name',
+    'last_name',
+    'phone',
+    'email',
+    'gstin',
+    'deal_value',
+    'value',
+    'invoice_total',
+    'total_amount',
+    'status',
+})
+
+
 class CustomFieldDefinitionSerializer(serializers.ModelSerializer):
     class Meta:
         model = CustomFieldDefinition
@@ -22,6 +39,30 @@ class CustomFieldDefinitionSerializer(serializers.ModelSerializer):
             'created_at',
         ]
         read_only_fields = ['id', 'created_at']
+
+    def validate_key(self, value):
+        normalized = (value or '').strip().lower()
+        if normalized in LOCKED_CORE_FIELD_KEYS:
+            raise serializers.ValidationError(
+                f'"{normalized}" is a reserved core system field and cannot be used as a custom field key.'
+            )
+        return normalized
+
+    def validate(self, attrs):
+        request = self.context.get('request')
+        if request and request.user and self.instance is None:
+            tenant = get_active_tenant(request.user)
+            entity_type = attrs.get('entity_type')
+            if tenant and entity_type:
+                count = CustomFieldDefinition.objects.filter(
+                    tenant=tenant,
+                    entity_type=entity_type,
+                ).count()
+                if count >= MAX_CUSTOM_FIELDS_PER_ENTITY:
+                    raise serializers.ValidationError({
+                        'entity_type': f'Maximum {MAX_CUSTOM_FIELDS_PER_ENTITY} custom fields allowed per module.'
+                    })
+        return attrs
 
 
 class AccountSerializer(serializers.ModelSerializer):

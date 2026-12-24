@@ -102,6 +102,17 @@ class AgencyQuoteSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError('At least one service line item is required.')
         return value
 
+    def validate_custom_data(self, value):
+        request = self.context.get('request')
+        if not request:
+            return value
+        from crm.validators import validate_custom_data
+        from lead_ops.permissions import get_active_tenant
+
+        tenant = get_active_tenant(request.user)
+        enforce_required = self.instance is None
+        return validate_custom_data(tenant.id, 'invoice', value, enforce_required=enforce_required)
+
     def _save_items_and_totals(self, quote: AgencyQuote, items_data: list[dict]):
         totals = compute_document_totals(items_data)
         quote.subtotal = totals['subtotal']
@@ -230,6 +241,7 @@ class AgencyInvoiceSerializer(serializers.ModelSerializer):
             'payment_link_url',
             'upi_qr_payload',
             'erp_invoice_id',
+            'custom_data',
             'notes',
             'items',
             'payments',
@@ -257,6 +269,17 @@ class AgencyInvoiceSerializer(serializers.ModelSerializer):
         if not value:
             raise serializers.ValidationError('At least one service line item is required.')
         return value
+
+    def validate_custom_data(self, value):
+        request = self.context.get('request')
+        if not request:
+            return value
+        from crm.validators import validate_custom_data
+        from lead_ops.permissions import get_active_tenant
+
+        tenant = get_active_tenant(request.user)
+        enforce_required = self.instance is None
+        return validate_custom_data(tenant.id, 'invoice', value, enforce_required=enforce_required)
 
     def _save_items_and_totals(self, invoice: AgencyInvoice, items_data: list[dict]):
         totals = compute_document_totals(items_data)

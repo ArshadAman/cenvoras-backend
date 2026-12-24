@@ -50,8 +50,54 @@ from crm.views_integrations import (
     MetaWebhookAPIView,
     MetaWebhookEventViewSet,
 )
-from crm.views_onboarding import ApplyIndustryTemplateAPIView, CRMSettingsAPIView
+from crm.views_onboarding import (
+    ApplyIndustryTemplateAPIView,
+    CRMBrandingLogoUploadAPIView,
+    CRMSettingsAPIView,
+)
 from crm.views_pipeline import ConvertLeadAPIView, DealViewSet, PipelineViewSet
+from crm.views_portal import (
+    AssetCollectionViewSet,
+    ClientApprovalViewSet,
+    ClientPortalSettingsAPIView,
+    DealExpenseViewSet,
+    DealProfitReportAPIView,
+    PaymentWebhookAPIView,
+    PortalApprovalDecideAPIView,
+    PortalRequestOTPAPIView,
+    PortalSummaryAPIView,
+    PortalVerifyOTPAPIView,
+    PromoCodeViewSet,
+    PublicInvoiceApplyPromoAPIView,
+    PublicInvoiceCheckoutAPIView,
+    PublicQuotePreviewTotalAPIView,
+    PublicQuoteSignAPIView,
+)
+from crm.views_helpdesk import (
+    ChannelAccountViewSet,
+    ConversationViewSet,
+    InboxWebhookAPIView,
+    KBArticleViewSet,
+    PublicKBListAPIView,
+    PublicLiveChatMessageAPIView,
+    SLAPolicyViewSet,
+    TicketViewSet,
+)
+from crm.views_scheduling import (
+    BookingRuleViewSet,
+    BookingViewSet,
+    CRMRolePrivacyViewSet,
+    PublicBookingReserveAPIView,
+    PublicBookingRuleAPIView,
+    ResourceReservationViewSet,
+    ResourceViewSet,
+)
+from crm.views_automations import (
+    AutomationFlowViewSet,
+    AutomationRunViewSet,
+    EmailCampaignViewSet,
+    ReferralRecordViewSet,
+)
 
 
 @api_view(['GET'])
@@ -80,10 +126,29 @@ router.register(r'integrations/meta/events', MetaWebhookEventViewSet, basename='
 router.register(r'integrations/meta/capi-events', MetaConversionEventViewSet, basename='crm-meta-capi-events')
 router.register(r'integrations/meta/audiences', MetaCustomAudienceViewSet, basename='crm-meta-audiences')
 router.register(r'integrations/meta/rules', MetaAutomationRuleViewSet, basename='crm-meta-rules')
+router.register(r'promo-codes', PromoCodeViewSet, basename='crm-promo-codes')
+router.register(r'asset-collections', AssetCollectionViewSet, basename='crm-asset-collections')
+router.register(r'approvals', ClientApprovalViewSet, basename='crm-approvals')
+router.register(r'deal-expenses', DealExpenseViewSet, basename='crm-deal-expenses')
+router.register(r'inbox/channels', ChannelAccountViewSet, basename='crm-inbox-channels')
+router.register(r'inbox/conversations', ConversationViewSet, basename='crm-inbox-conversations')
+router.register(r'helpdesk/sla-policies', SLAPolicyViewSet, basename='crm-helpdesk-sla')
+router.register(r'helpdesk/tickets', TicketViewSet, basename='crm-helpdesk-tickets')
+router.register(r'helpdesk/kb', KBArticleViewSet, basename='crm-helpdesk-kb')
+router.register(r'scheduling/booking-rules', BookingRuleViewSet, basename='crm-booking-rules')
+router.register(r'scheduling/bookings', BookingViewSet, basename='crm-bookings')
+router.register(r'scheduling/resources', ResourceViewSet, basename='crm-resources')
+router.register(r'scheduling/reservations', ResourceReservationViewSet, basename='crm-reservations')
+router.register(r'settings/role-privacy', CRMRolePrivacyViewSet, basename='crm-role-privacy')
+router.register(r'automations/flows', AutomationFlowViewSet, basename='crm-automation-flows')
+router.register(r'automations/runs', AutomationRunViewSet, basename='crm-automation-runs')
+router.register(r'campaigns/email', EmailCampaignViewSet, basename='crm-email-campaigns')
+router.register(r'referrals', ReferralRecordViewSet, basename='crm-referrals')
 
 urlpatterns = [
     path('health/', crm_health, name='crm-health'),
     path('settings/', CRMSettingsAPIView.as_view(), name='crm-settings'),
+    path('settings/branding-logo/', CRMBrandingLogoUploadAPIView.as_view(), name='crm-branding-logo'),
     path('onboarding/apply-template/', ApplyIndustryTemplateAPIView.as_view(), name='crm-apply-template'),
     path('leads/<uuid:lead_id>/convert/', ConvertLeadAPIView.as_view(), name='crm-lead-convert'),
     path('outreach/log/', LogOutreachAPIView.as_view(), name='crm-outreach-log'),
@@ -92,6 +157,22 @@ urlpatterns = [
     path('webhooks/leads/<str:token>/', WebhookLeadIngestAPIView.as_view(), name='crm-webhook-lead-ingest'),
     path('public/quotes/<str:public_token>/', PublicQuoteDetailAPIView.as_view(), name='crm-public-quote-detail'),
     path('public/quotes/<str:public_token>/respond/', PublicQuoteRespondAPIView.as_view(), name='crm-public-quote-respond'),
+    path('public/quotes/<str:public_token>/preview-total/', PublicQuotePreviewTotalAPIView.as_view(), name='crm-public-quote-preview-total'),
+    path('public/quotes/<str:public_token>/sign/', PublicQuoteSignAPIView.as_view(), name='crm-public-quote-sign'),
+    path('public/invoices/<uuid:invoice_id>/apply-promo/', PublicInvoiceApplyPromoAPIView.as_view(), name='crm-public-invoice-apply-promo'),
+    path('public/invoices/<uuid:invoice_id>/checkout/', PublicInvoiceCheckoutAPIView.as_view(), name='crm-public-invoice-checkout'),
+    path('portal/settings/', ClientPortalSettingsAPIView.as_view(), name='crm-portal-settings'),
+    path('portal/<slug:slug>/request-otp/', PortalRequestOTPAPIView.as_view(), name='crm-portal-request-otp'),
+    path('portal/<slug:slug>/verify-otp/', PortalVerifyOTPAPIView.as_view(), name='crm-portal-verify-otp'),
+    path('portal/<slug:slug>/summary/', PortalSummaryAPIView.as_view(), name='crm-portal-summary'),
+    path('portal/<slug:slug>/approvals/<uuid:approval_id>/decide/', PortalApprovalDecideAPIView.as_view(), name='crm-portal-approval-decide'),
+    path('webhooks/payments/<str:provider>/<slug:tenant_slug>/', PaymentWebhookAPIView.as_view(), name='crm-payment-webhook'),
+    path('webhooks/inbox/<str:channel>/<slug:tenant_slug>/', InboxWebhookAPIView.as_view(), name='crm-inbox-webhook'),
+    path('public/chat/<str:widget_key>/message/', PublicLiveChatMessageAPIView.as_view(), name='crm-public-live-chat'),
+    path('public/kb/<slug:portal_slug>/', PublicKBListAPIView.as_view(), name='crm-public-kb'),
+    path('public/book/<slug:slug>/', PublicBookingRuleAPIView.as_view(), name='crm-public-booking-rule'),
+    path('public/book/<slug:slug>/reserve/', PublicBookingReserveAPIView.as_view(), name='crm-public-booking-reserve'),
+    path('analytics/deal-profit/', DealProfitReportAPIView.as_view(), name='crm-analytics-deal-profit'),
     path('analytics/overview/', CRMSmartDashboardAPIView.as_view(), name='crm-analytics-overview'),
     path('analytics/forecast/', CRMRevenueForecastAPIView.as_view(), name='crm-analytics-forecast'),
     path('analytics/leaderboard/', CRMRepLeaderboardAPIView.as_view(), name='crm-analytics-leaderboard'),

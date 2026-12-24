@@ -13,9 +13,69 @@ from crm.models import (
     PipelineStage,
 )
 
+DEFAULT_TERMINOLOGY_LABELS: dict[str, str] = {
+    'leads': 'Leads',
+    'contacts': 'Contacts',
+    'accounts': 'Companies',
+    'deals': 'Deals',
+    'quotes': 'Quotes',
+    'invoices': 'Invoices',
+    'tasks': 'Tasks',
+}
+
 INDUSTRY_TEMPLATES: dict[str, dict[str, Any]] = {
+    'b2b_distribution': {
+        'pipeline_name': 'Wholesale Order Pipeline',
+        'terminology_labels': {
+            'leads': 'Inquiries',
+            'contacts': 'Dealers',
+            'accounts': 'Distributors',
+            'deals': 'Orders',
+            'quotes': 'Rate Quotes',
+            'invoices': 'GST Invoices',
+            'tasks': 'Follow-ups',
+        },
+        'stages': [
+            {'name': 'New Inquiry', 'order': 1, 'win_probability': 15, 'color': '#3B82F6'},
+            {'name': 'Rate Quote Sent', 'order': 2, 'win_probability': 35, 'color': '#6366F1'},
+            {'name': 'Price Negotiation', 'order': 3, 'win_probability': 60, 'color': '#F59E0B'},
+            {'name': 'PO Received', 'order': 4, 'win_probability': 85, 'color': '#14B8A6'},
+            {'name': 'Dispatched / Won', 'order': 5, 'win_probability': 100, 'is_won': True, 'color': '#10B981'},
+            {'name': 'Order Lost', 'order': 6, 'win_probability': 0, 'is_lost': True, 'color': '#EF4444'},
+        ],
+        'custom_fields': [
+            {'entity_type': 'account', 'key': 'credit_period_days', 'label': 'Credit Period (Days)', 'field_type': 'number', 'show_in_list': True, 'order': 1},
+            {'entity_type': 'account', 'key': 'dealer_tier', 'label': 'Dealer Tier', 'field_type': 'select', 'options': ['Platinum', 'Gold', 'Silver', 'New'], 'show_in_list': True, 'order': 2},
+            {'entity_type': 'contact', 'key': 'territory', 'label': 'Sales Territory', 'field_type': 'text', 'show_in_list': True, 'order': 1},
+            {'entity_type': 'deal', 'key': 'payment_terms', 'label': 'Payment Terms', 'field_type': 'select', 'options': ['Advance', 'COD', 'Net 15', 'Net 30', 'Net 45'], 'show_in_list': True, 'order': 1},
+            {'entity_type': 'deal', 'key': 'dispatch_mode', 'label': 'Dispatch Mode', 'field_type': 'select', 'options': ['Transport', 'Courier', 'Self Pickup', 'Own Fleet'], 'order': 2},
+            {'entity_type': 'invoice', 'key': 'eway_bill_no', 'label': 'E-Way Bill No.', 'field_type': 'text', 'show_in_list': True, 'order': 1},
+            {'entity_type': 'invoice', 'key': 'transporter_name', 'label': 'Transporter Name', 'field_type': 'text', 'order': 2},
+        ],
+        'call_script': {
+            'name': 'Dealer Re-Order Follow-up Script',
+            'body': 'Hi {{lead.name}}, calling from {{tenant.business_name}}. Checking if you need stock replenishment or updated wholesale rates for this week?',
+            'objections': [
+                {'objection': 'Stock is still available', 'rebuttal': 'No problem! When should I check back so you do not run short before your peak days?'},
+                {'objection': 'Competitor quoted lower', 'rebuttal': 'Let me check if we can match on bulk slab pricing or offer faster dispatch credit terms.'},
+            ],
+        },
+        'templates': [
+            {'channel': 'whatsapp', 'name': 'Wholesale Rate Sheet', 'subject': '', 'body': 'Hi {{contact.first_name}}, sharing our latest wholesale rate sheet from {{tenant.business_name}}. Reply with quantities for a quick GST quote.'},
+            {'channel': 'email', 'name': 'Rate Quotation Follow-up', 'subject': 'Wholesale Quotation - {{tenant.business_name}}', 'body': 'Hi {{contact.first_name}},\n\nPlease find attached our wholesale quotation and dispatch terms.\n\nRegards,\n{{owner.name}}'},
+        ],
+    },
     'real_estate': {
         'pipeline_name': 'Property Sales Pipeline',
+        'terminology_labels': {
+            'leads': 'Enquiries',
+            'contacts': 'Buyers',
+            'accounts': 'Channel Partners',
+            'deals': 'Bookings',
+            'quotes': 'Cost Sheets',
+            'invoices': 'Tax Invoices',
+            'tasks': 'Site Follow-ups',
+        },
         'stages': [
             {'name': 'Site Inquiry', 'order': 1, 'win_probability': 15, 'color': '#3B82F6'},
             {'name': 'Site Visit Scheduled', 'order': 2, 'win_probability': 35, 'color': '#6366F1'},
@@ -128,12 +188,16 @@ INDUSTRY_TEMPLATES: dict[str, dict[str, Any]] = {
 
 
 def apply_industry_template(tenant, template_key: str) -> dict[str, Any]:
-    """Idempotently seed Pipeline, Stages, CustomFields, CallScript, and MessageTemplates."""
+    """Idempotently seed Pipeline, Stages, CustomFields, Terminology, CallScript, and MessageTemplates."""
     spec = INDUSTRY_TEMPLATES[template_key]
     with transaction.atomic():
         settings_obj, _ = CRMSettings.objects.get_or_create(tenant=tenant)
         settings_obj.industry_template = template_key
         settings_obj.onboarding_completed = True
+        settings_obj.terminology_labels = {
+            **DEFAULT_TERMINOLOGY_LABELS,
+            **spec.get('terminology_labels', {}),
+        }
         settings_obj.save()
 
         pipeline, p_created = Pipeline.objects.get_or_create(

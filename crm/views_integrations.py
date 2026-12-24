@@ -143,20 +143,29 @@ class MetaOAuthCallbackAPIView(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request):
-        error = request.query_params.get('error')
-        if error:
-            return _frontend_settings_redirect({'tab': 'integrations', 'meta_error': error[:100]})
-
         state = request.query_params.get('state', '')
         code = request.query_params.get('code', '')
-        if not state or not code:
-            return _frontend_settings_redirect({'tab': 'integrations', 'meta_error': 'missing_params'})
+        error = request.query_params.get('error')
 
-        cache_key = f'{OAUTH_STATE_PREFIX}{state}'
-        state_data = cache.get(cache_key)
-        cache.delete(cache_key)  # single-use nonce
+        state_data = None
+        if state:
+            cache_key = f'{OAUTH_STATE_PREFIX}{state}'
+            state_data = cache.get(cache_key)
+            cache.delete(cache_key)  # single-use nonce
+
+        is_inbox = bool(state_data and state_data.get('purpose') == 'inbox')
+        redirect_fn = _frontend_inbox_redirect if is_inbox else (
+            lambda p: _frontend_settings_redirect({'tab': 'integrations', **p})
+        )
+
+        if error:
+            return redirect_fn({'meta_error': error[:100]})
+
+        if not state or not code:
+            return redirect_fn({'meta_error': 'missing_params'})
+
         if not state_data:
-            return _frontend_settings_redirect({'tab': 'integrations', 'meta_error': 'invalid_state'})
+            return redirect_fn({'meta_error': 'invalid_state'})
 
         try:
             short_tok = exchange_code_for_token(code)

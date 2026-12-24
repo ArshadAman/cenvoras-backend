@@ -178,6 +178,7 @@ class MetaOAuthCallbackAPIView(APIView):
             # Unified Inbox Messaging OAuth: create real ChannelAccount(s) and return to /crm/inbox
             if state_data.get('purpose') == 'inbox':
                 import json as _json
+                import requests as _requests
                 from crm.models_helpdesk import ChannelAccount
 
                 inbox_channel = state_data.get('channel') or 'messenger'
@@ -196,6 +197,15 @@ class MetaOAuthCallbackAPIView(APIView):
                     )
                     ch_obj.set_credentials(_json.dumps({'page_access_token': page_token}))
                     ch_obj.save(update_fields=['credentials_encrypted'])
+                    # Auto-subscribe the Page to Cenvora's single shared Meta webhook (non-fatal)
+                    try:
+                        _requests.post(
+                            f'https://graph.facebook.com/v21.0/{page_id}/subscribed_apps',
+                            params={'subscribed_fields': 'messages', 'access_token': page_token},
+                            timeout=5,
+                        )
+                    except Exception as sub_exc:
+                        logger.warning('Page webhook auto-subscribe skipped for %s: %s', page_id, sub_exc)
                     created_count += 1
                 if created_count == 0:
                     return _frontend_inbox_redirect({'meta_error': 'no_pages_found'})

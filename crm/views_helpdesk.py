@@ -411,3 +411,50 @@ class PublicKBListAPIView(APIView):
         if q:
             qs = qs.filter(Q(title__icontains=q) | Q(body__icontains=q) | Q(category__icontains=q))
         return Response(KBArticleSerializer(qs, many=True).data)
+
+
+class SharedMetaInboxWebhookAPIView(APIView):
+    """Single shared Meta webhook routing Messenger/IG DMs to the right tenant by page_id."""
+
+    permission_classes = [permissions.AllowAny]
+
+    def get(self, request):
+        import os
+        from django.http import HttpResponse
+
+        mode = request.query_params.get('hub.mode')
+        token = request.query_params.get('hub.verify_token')
+        challenge = request.query_params.get('hub.challenge', '')
+        expected = os.environ.get('META_WEBHOOK_VERIFY_TOKEN', '').strip()
+        if mode == 'subscribe' and expected and token == expected:
+            return HttpResponse(challenge, content_type='text/plain', status=200)
+        return Response({'detail': 'Webhook verification failed.'}, status=status.HTTP_403_FORBIDDEN)
+
+    def post(self, request):
+        data = request.data if isinstance(request.data, dict) else {}
+        ingested = 0
+        for entry in data.get('entry') or []:
+            entry_id = str(entry.get('id') or '')
+            for event in entry.get('messaging') or []:
+                msg_obj = event.get('message') or {}
+                if msg_obj.get('is_echo'):
+                    continue
+                text = (msg_obj.get('text') or '').strip()
+                if not text:
+                    continue
+                sender_id = str((event.get('sender') or {}).get('id') or '')
+                recipient_id = str((event.get('recipient') or {}).get('id') or entry_id)
+                ch = ChannelAccount.objects.filter(identifier=recipient_id, is_active=True).first()
+                if not ch:
+                    continue
+                _ingest_inbound_message(
+                    ch.tenant,
+                    ch.channel,
+                    text,
+                    channel_account=ch,
+                    external_thread_id=sender_id,
+                    external_message_id=str(msg_obj.get('mid') or ''),
+                    sender_name=f'{ch.channel.title()} User {sender_id[-4:]}',
+                )
+                ingested += 1
+        return Response({'status': 'ok', 'ingested': ingested}, status=status.HTTP_200_OK)

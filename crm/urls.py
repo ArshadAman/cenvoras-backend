@@ -83,6 +83,7 @@ from crm.views_helpdesk import (
     PublicKBListAPIView,
     PublicLiveChatMessageAPIView,
     SLAPolicyViewSet,
+    SharedMetaInboxWebhookAPIView,
     TicketViewSet,
 )
 from crm.views_scheduling import (
@@ -172,6 +173,7 @@ urlpatterns = [
     path('portal/<slug:slug>/tickets/<uuid:ticket_id>/reply/', PortalTicketReplyAPIView.as_view(), name='crm-portal-ticket-reply'),
     path('webhooks/payments/<str:provider>/<slug:tenant_slug>/', PaymentWebhookAPIView.as_view(), name='crm-payment-webhook'),
     path('webhooks/inbox/<str:channel>/<slug:tenant_slug>/', InboxWebhookAPIView.as_view(), name='crm-inbox-webhook'),
+    path('webhooks/meta-inbox/', SharedMetaInboxWebhookAPIView.as_view(), name='crm-shared-meta-inbox-webhook'),
     path('public/chat/<str:widget_key>/message/', PublicLiveChatMessageAPIView.as_view(), name='crm-public-live-chat'),
     path('public/kb/<slug:portal_slug>/', PublicKBListAPIView.as_view(), name='crm-public-kb'),
     path('public/book/<slug:slug>/', PublicBookingRuleAPIView.as_view(), name='crm-public-booking-rule'),

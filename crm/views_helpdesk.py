@@ -216,18 +216,21 @@ class ChannelAccountViewSet(viewsets.ModelViewSet):
             return Response({'detail': err_msg}, status=status.HTTP_502_BAD_GATEWAY)
 
         synced = 0
-        for conv_item in data.get('data') or []:
+        raw_threads = data.get('data') or []
+        messages_seen = 0
+        already_synced = 0
+        for conv_item in raw_threads:
             ext_thread_id = str(conv_item.get('id') or '')
             msgs = ((conv_item.get('messages') or {}).get('data')) or []
             for m in reversed(msgs):
                 text = (m.get('message') or '').strip()
                 if not text:
                     continue
+                messages_seen += 1
                 sender = m.get('from') or {}
                 sender_id = str(sender.get('id') or '')
                 sender_name = str(sender.get('name') or f'{ch.channel.title()} User')
                 ext_msg_id = str(m.get('id') or '')
-                # Skip echoes sent by the Page itself when no thread exists yet, or store cleanly
                 _, _, dup = _ingest_inbound_message(
                     ch.tenant,
                     ch.channel,
@@ -237,10 +240,30 @@ class ChannelAccountViewSet(viewsets.ModelViewSet):
                     external_message_id=ext_msg_id,
                     sender_name=sender_name if sender_id != ch.identifier else f'{ch.name} (Page)',
                 )
-                if not dup:
+                if dup:
+                    already_synced += 1
+                else:
                     synced += 1
 
-        return Response({'status': 'synced', 'synced': synced, 'channel': ch.channel})
+        detail = ''
+        if len(raw_threads) == 0 and ch.channel == 'instagram':
+            detail = (
+                'Meta returned 0 Instagram threads for this Page. Check: '
+                '(1) Instagram Settings → Messages → Connected tools → Allow access to messages is ON, '
+                '(2) the DM is in Primary/General (not Message Requests), and '
+                '(3) this Facebook Page is linked to that Instagram Business account.'
+            )
+
+        return Response({
+            'status': 'synced',
+            'synced': synced,
+            'channel': ch.channel,
+            'threads_returned': len(raw_threads),
+            'messages_seen': messages_seen,
+            'already_synced': already_synced,
+            'ig_account_id': (ch.config_json or {}).get('ig_account_id', ''),
+            'detail': detail,
+        })
 
 
 class ConversationViewSet(viewsets.ModelViewSet):
@@ -515,7 +538,8 @@ class SharedMetaInboxWebhookAPIView(APIView):
         ingested = 0
         for entry in data.get('entry') or []:
             entry_id = str(entry.get('id') or '')
-            for event in entry.get('messaging') or []:
+            events = list(entry.get('messaging') or []) + list(entry.get('standby') or [])
+            for event in events:
                 msg_obj = event.get('message') or {}
                 if msg_obj.get('is_echo'):
                     continue

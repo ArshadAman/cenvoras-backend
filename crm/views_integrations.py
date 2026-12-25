@@ -217,11 +217,13 @@ class MetaOAuthCallbackAPIView(APIView):
                     ch_obj.save(update_fields=['credentials_encrypted', 'config_json'])
                     # Auto-subscribe the Page to Cenvora's single shared Meta webhook (non-fatal)
                     try:
-                        _requests.post(
+                        sub_resp = _requests.post(
                             f'https://graph.facebook.com/v21.0/{page_id}/subscribed_apps',
                             params={'subscribed_fields': 'messages', 'access_token': page_token},
                             timeout=5,
                         )
+                        if sub_resp.status_code >= 400:
+                            logger.warning('Page webhook auto-subscribe failed for %s: %s %s', page_id, sub_resp.status_code, sub_resp.text[:300])
                     except Exception as sub_exc:
                         logger.warning('Page webhook auto-subscribe skipped for %s: %s', page_id, sub_exc)
                     created_count += 1

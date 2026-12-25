@@ -196,7 +196,25 @@ class MetaOAuthCallbackAPIView(APIView):
                         defaults={'name': page_name, 'is_active': True},
                     )
                     ch_obj.set_credentials(_json.dumps({'page_access_token': page_token}))
-                    ch_obj.save(update_fields=['credentials_encrypted'])
+                    cfg_meta = {'page_id': page_id}
+                    if inbox_channel == 'instagram':
+                        try:
+                            ig_resp = _requests.get(
+                                f'https://graph.facebook.com/v21.0/{page_id}',
+                                params={
+                                    'fields': 'instagram_business_account{id,username}',
+                                    'access_token': page_token,
+                                },
+                                timeout=5,
+                            ).json()
+                            ig_acct = ig_resp.get('instagram_business_account') or {}
+                            if ig_acct.get('id'):
+                                cfg_meta['ig_account_id'] = str(ig_acct['id'])
+                                cfg_meta['ig_username'] = str(ig_acct.get('username') or '')
+                        except Exception as ig_exc:
+                            logger.warning('IG account lookup skipped for %s: %s', page_id, ig_exc)
+                    ch_obj.config_json = cfg_meta
+                    ch_obj.save(update_fields=['credentials_encrypted', 'config_json'])
                     # Auto-subscribe the Page to Cenvora's single shared Meta webhook (non-fatal)
                     try:
                         _requests.post(

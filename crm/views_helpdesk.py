@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from datetime import timedelta
 
 from django.db import transaction
@@ -36,6 +37,8 @@ from crm.serializers_helpdesk import (
     TicketSerializer,
 )
 from lead_ops.permissions import get_active_tenant
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_SLA_MINUTES = {
     'urgent': (15, 240),
@@ -519,8 +522,17 @@ class SharedMetaInboxWebhookAPIView(APIView):
                     continue
                 sender_id = str((event.get('sender') or {}).get('id') or '')
                 recipient_id = str((event.get('recipient') or {}).get('id') or entry_id)
-                ch = ChannelAccount.objects.filter(identifier=recipient_id, is_active=True).first()
+                ch = (
+                    ChannelAccount.objects.filter(is_active=True)
+                    .filter(
+                        Q(identifier=recipient_id)
+                        | Q(config_json__ig_account_id=recipient_id)
+                        | Q(config_json__page_id=recipient_id)
+                    )
+                    .first()
+                )
                 if not ch:
+                    logger.warning('SharedMetaInboxWebhook: no ChannelAccount for recipient_id=%s', recipient_id)
                     continue
                 _ingest_inbound_message(
                     ch.tenant,

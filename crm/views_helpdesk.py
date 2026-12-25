@@ -164,6 +164,81 @@ class ChannelAccountViewSet(viewsets.ModelViewSet):
     def perform_create(self, serializer):
         serializer.save(tenant=get_active_tenant(self.request.user))
 
+    @action(detail=True, methods=['post'])
+    def sync(self, request, pk=None):
+        """Pull recent Messenger/Instagram conversations from Meta Graph API into Unified Inbox."""
+        import json as _json
+        import requests as _requests
+
+        ch = self.get_object()
+        if ch.channel == 'whatsapp':
+            return Response({
+                'status': 'webhook_only',
+                'synced': 0,
+                'detail': 'WhatsApp Business Cloud API does not expose past chat history via Graph API; new messages arrive automatically via webhook.',
+            })
+        if ch.channel not in ('messenger', 'instagram'):
+            return Response({'status': 'skipped', 'synced': 0, 'detail': f'Sync not supported for {ch.channel}.'})
+
+        raw_creds = ch.get_credentials()
+        try:
+            creds = _json.loads(raw_creds) if raw_creds else {}
+        except Exception:
+            creds = {}
+        token = creds.get('page_access_token') or creds.get('access_token') or ''
+        if not token or not ch.identifier:
+            return Response(
+                {'detail': 'Missing Page ID or access token on this channel.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        platform = 'instagram' if ch.channel == 'instagram' else 'messenger'
+        try:
+            resp = _requests.get(
+                f'https://graph.facebook.com/v21.0/{ch.identifier}/conversations',
+                params={
+                    'platform': platform,
+                    'fields': 'id,messages.limit(20){id,message,from,created_time}',
+                    'limit': 25,
+                    'access_token': token,
+                },
+                timeout=15,
+            )
+            data = resp.json()
+        except Exception as exc:
+            return Response({'detail': f'Meta API request failed: {exc}'}, status=status.HTTP_502_BAD_GATEWAY)
+
+        if resp.status_code >= 400 or 'error' in data:
+            err_msg = (data.get('error') or {}).get('message') or 'Meta API returned an error.'
+            return Response({'detail': err_msg}, status=status.HTTP_502_BAD_GATEWAY)
+
+        synced = 0
+        for conv_item in data.get('data') or []:
+            ext_thread_id = str(conv_item.get('id') or '')
+            msgs = ((conv_item.get('messages') or {}).get('data')) or []
+            for m in reversed(msgs):
+                text = (m.get('message') or '').strip()
+                if not text:
+                    continue
+                sender = m.get('from') or {}
+                sender_id = str(sender.get('id') or '')
+                sender_name = str(sender.get('name') or f'{ch.channel.title()} User')
+                ext_msg_id = str(m.get('id') or '')
+                # Skip echoes sent by the Page itself when no thread exists yet, or store cleanly
+                _, _, dup = _ingest_inbound_message(
+                    ch.tenant,
+                    ch.channel,
+                    text,
+                    channel_account=ch,
+                    external_thread_id=ext_thread_id,
+                    external_message_id=ext_msg_id,
+                    sender_name=sender_name if sender_id != ch.identifier else f'{ch.name} (Page)',
+                )
+                if not dup:
+                    synced += 1
+
+        return Response({'status': 'synced', 'synced': synced, 'channel': ch.channel})
+
 
 class ConversationViewSet(viewsets.ModelViewSet):
     permission_classes = [IsCRMTenantMember]

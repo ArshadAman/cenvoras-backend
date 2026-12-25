@@ -510,6 +510,8 @@ class SharedMetaInboxWebhookAPIView(APIView):
 
     def post(self, request):
         data = request.data if isinstance(request.data, dict) else {}
+        obj_type = str(data.get('object') or '').lower()
+        obj_channel = 'instagram' if obj_type == 'instagram' else ('messenger' if obj_type == 'page' else '')
         ingested = 0
         for entry in data.get('entry') or []:
             entry_id = str(entry.get('id') or '')
@@ -522,17 +524,14 @@ class SharedMetaInboxWebhookAPIView(APIView):
                     continue
                 sender_id = str((event.get('sender') or {}).get('id') or '')
                 recipient_id = str((event.get('recipient') or {}).get('id') or entry_id)
-                ch = (
-                    ChannelAccount.objects.filter(is_active=True)
-                    .filter(
-                        Q(identifier=recipient_id)
-                        | Q(config_json__ig_account_id=recipient_id)
-                        | Q(config_json__page_id=recipient_id)
-                    )
-                    .first()
+                base_qs = ChannelAccount.objects.filter(is_active=True).filter(
+                    Q(identifier=recipient_id)
+                    | Q(config_json__ig_account_id=recipient_id)
+                    | Q(config_json__page_id=recipient_id)
                 )
+                ch = (base_qs.filter(channel=obj_channel).first() if obj_channel else None) or base_qs.first()
                 if not ch:
-                    logger.warning('SharedMetaInboxWebhook: no ChannelAccount for recipient_id=%s', recipient_id)
+                    logger.warning('SharedMetaInboxWebhook: no ChannelAccount for recipient_id=%s object=%s', recipient_id, obj_type)
                     continue
                 _ingest_inbound_message(
                     ch.tenant,
